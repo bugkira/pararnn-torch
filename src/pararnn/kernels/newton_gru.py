@@ -46,6 +46,15 @@ def _compose_diag(j_left, r_left, j_right, r_right):
 
 
 @triton.jit
+def _gru_pred(h_prev, zx, rx, nx, az, ar, an):
+    """App. A / step only — no Jacobian (init path)."""
+    z = tl.sigmoid(az * h_prev + zx)
+    r = tl.sigmoid(ar * h_prev + rx)
+    n = _tanh(an * (h_prev * r) + nx)
+    return (1.0 - z) * h_prev + z * n
+
+
+@triton.jit
 def _gru_pred_j(h_prev, zx, rx, nx, az, ar, an):
     """Eq. 3.1a and diagonal J (eq. 3.2a), elementwise A_*."""
     z = tl.sigmoid(az * h_prev + zx)
@@ -127,7 +136,7 @@ def _gru_init_kernel(
         row = _bt_row(pid_b, bt_ptr, HAS_BT)
         h0 = load_acc(h0_ptr + row * stride_h0b + offs_d * stride_h0d, dmask, 0.0)
         h_prev = tl.where((offs_t == 0)[:, None], h0[None, :], 0.0)
-    h_new, _ = _gru_pred_j(h_prev, zx, rx, nx, az, ar, an)
+    h_new = _gru_pred(h_prev, zx, rx, nx, az, ar, an)
     store_acc(
         h_ptr + pid_b * stride_hb + offs_t[:, None] * stride_ht + offs_d[None, :] * stride_hd,
         h_new,
@@ -341,7 +350,7 @@ def _newton_gru_fused_impl(
     cu_seqlens: Tensor | None = None,
     block_table: Tensor | None = None,
     early_exit_atol: float | None = None,
-    residual_fn=None,
+    residual_history: list[float] | None = None,
     iters_done_out: list[int] | None = None,
 ) -> Tensor:
     """Alg. 1 for diagonal ParaGRU. Public entry: ``pararnn::newton_gru_fused``."""
@@ -434,12 +443,39 @@ def _newton_gru_fused_impl(
             HAS_CU=has_cu,
             HAS_BT=has_bt,
         )
+        log_fused_iter(
+            log,
+            "newton_gru_fused_iter",
+            it=it,
+            time=time,
+            batch=batch,
+            d_h=d_h,
+            n_chunks=n_chunks,
+        )
+        if fused_early_exit_hit(
+            r_loc,
+            early_exit_atol,
+            iters_done_out=iters_done_out,
+            it=it,
+            residual_history=residual_history,
+        ):
+            log_fused_done(
+                log,
+                "newton_gru_fused",
+                time=time,
+                batch=batch,
+                d_h=d_h,
+                max_iters=it,
+                n_chunks=n_chunks,
+                early_exit=True,
+            )
+            return h
         if h32 is not None and r32 is not None:
             fp32_omega_add(h, r_loc, omega_f, h32, r32)
         else:
             if incl_r is None:
                 raise RuntimeError("fused GRU scan buffer missing for n_chunks>1")
-            incl_r.copy_(scan_chunk_aggregates(agg_j, agg_r))
+            incl_r = scan_chunk_aggregates(agg_j, agg_r, out=incl_r)
             _gru_apply_update_kernel[grid_td](
                 h,
                 j_loc,
@@ -455,33 +491,6 @@ def _newton_gru_fused_impl(
                 BLOCK_T=_BLOCK_T,
                 BLOCK_D=_BLOCK_D,
             )
-        log_fused_iter(
-            log,
-            "newton_gru_fused_iter",
-            it=it,
-            time=time,
-            batch=batch,
-            d_h=d_h,
-            n_chunks=n_chunks,
-        )
-        if fused_early_exit_hit(
-            residual_fn,
-            early_exit_atol,
-            h,
-            iters_done_out=iters_done_out,
-            it=it,
-        ):
-            log_fused_done(
-                log,
-                "newton_gru_fused",
-                time=time,
-                batch=batch,
-                d_h=d_h,
-                max_iters=it + 1,
-                n_chunks=n_chunks,
-                early_exit=True,
-            )
-            return h
     mark_fused_iters_done(iters_done_out, max_iters)
     log_fused_done(
         log,

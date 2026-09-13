@@ -32,11 +32,12 @@ from pararnn.layout import LSTM_CELL, LSTM_HIDDEN
 
 log = logging.getLogger(__name__)
 
-# Same tiles as scan_block2 (6 scan lanes).
-_BLOCK_T = 64
+# Match ParaGRU leaf span, then one more pad step so T=32768 stays on the
+# Triton chunk-incl path (256 tiles × BLOCK_T=128). Past that pad, eager
+# ``scan_block2`` on aggregates.
+_BLOCK_T = 128
 _BLOCK_D = 16
-# Leaf pad: 64 tiles × BLOCK_T = 4096. Past that, eager Blelloch on aggregates.
-_CHUNK_PAD = 64
+_CHUNK_PAD = 256
 
 
 @triton.jit
@@ -660,7 +661,7 @@ def _newton_lstm_fused_impl(
     h0: Tensor | None = None,
     block_table: Tensor | None = None,
     early_exit_atol: float | None = None,
-    residual_fn=None,
+    residual_history: list[float] | None = None,
     iters_done_out: list[int] | None = None,
 ) -> Tensor:
     """Alg. 1 for CIFG ParaLSTM. Public entry: ``pararnn::newton_lstm_fused``."""
@@ -741,21 +742,47 @@ def _newton_lstm_fused_impl(
             BLOCK_D=_BLOCK_D,
             HAS_BT=has_bt,
         )
+        log_fused_iter(
+            log,
+            "newton_lstm_fused_iter",
+            it=it,
+            time=time,
+            batch=batch,
+            d_h=d_h,
+            n_chunks=n_chunks,
+        )
+        if fused_early_exit_hit(
+            r_loc,
+            early_exit_atol,
+            iters_done_out=iters_done_out,
+            it=it,
+            residual_history=residual_history,
+        ):
+            log_fused_done(
+                log,
+                "newton_lstm_fused",
+                time=time,
+                batch=batch,
+                d_h=d_h,
+                max_iters=it,
+                n_chunks=n_chunks,
+                early_exit=True,
+            )
+            return states
         if states32 is not None and r32 is not None:
             fp32_omega_add(states, r_loc, omega_f, states32, r32)
         else:
             if incl_r is None:
                 raise RuntimeError("fused LSTM scan buffer missing for n_chunks>1")
-            incl_r.copy_(
-                incl_block_aggregates(
-                    agg_j,
-                    agg_r,
-                    n_state=2,
-                    chunk_incl_kernel=_chunk_incl_kernel,
-                    chunk_pad=_CHUNK_PAD,
-                    block_d=_BLOCK_D,
-                    logger=log,
-                )
+            incl_r = incl_block_aggregates(
+                agg_j,
+                agg_r,
+                n_state=2,
+                chunk_incl_kernel=_chunk_incl_kernel,
+                chunk_pad=_CHUNK_PAD,
+                block_d=_BLOCK_D,
+                logger=log,
+                out=incl_r,
             )
             _lstm_apply_update_kernel[grid_td](
                 states,
@@ -774,33 +801,6 @@ def _newton_lstm_fused_impl(
                 BLOCK_T=_BLOCK_T,
                 BLOCK_D=_BLOCK_D,
             )
-        log_fused_iter(
-            log,
-            "newton_lstm_fused_iter",
-            it=it,
-            time=time,
-            batch=batch,
-            d_h=d_h,
-            n_chunks=n_chunks,
-        )
-        if fused_early_exit_hit(
-            residual_fn,
-            early_exit_atol,
-            states,
-            iters_done_out=iters_done_out,
-            it=it,
-        ):
-            log_fused_done(
-                log,
-                "newton_lstm_fused",
-                time=time,
-                batch=batch,
-                d_h=d_h,
-                max_iters=it + 1,
-                n_chunks=n_chunks,
-                early_exit=True,
-            )
-            return states
     mark_fused_iters_done(iters_done_out, max_iters)
     log_fused_done(
         log,
