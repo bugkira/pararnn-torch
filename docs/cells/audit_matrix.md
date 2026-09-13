@@ -19,7 +19,7 @@ Diff **Kind**: `author` | `para` | `numerics` — see [fidelity](fidelity.md).
 | ParaM2RNN | matrix | research-variant / core | Mishra M²RNN | `para`: matrix core only; `numerics`: \(W{=}I\) init | `k \| v \| f_logit` | [para_m2rnn](matrix/para_m2rnn.md) |
 | ParaRWKV7 | matrix | paper-core | Peng RWKV-7 Goose | `para`: cell = monoid transition; Newton → scan | `(w,a,κ,v,k,r)` | [para_rwkv7](matrix/para_rwkv7.md) |
 | ParaTitans | matrix | research-variant | Behrouz Titans | `para`: shallow \(L{=}1\) diag memory | surprise + polish pack | [para_titans](matrix/para_titans.md) |
-| ParaCfC | continuous | research-variant | Hasani / ncps CfC | `para`: \(h\)↔candidate; \(W_b(x)\); `4 d_h` pack | `(f_pre, c_x, Δt, b)` | [para_cfc](continuous/para_cfc.md) |
+| ParaCfC | continuous | research-variant | Hasani / ncps CfC | `para`: \(h\)↔candidate; single `W_xb` + separate `Δt` | `(f_pre, c_x, b)` + `dt` | [para_cfc](continuous/para_cfc.md) |
 
 ## How to audit
 

@@ -4,6 +4,9 @@ Optional CUDA backend for ``scan_block4``. Same monoid as eager ``_mm4``/``_mv4`
 CUDA float16/float32, and bf16 on compute capability ≥ 8.0; algebra in fp32.
 DRAM is the tensor dtype.
 
+``reverse_scan_block4`` on ``backend='triton'`` walks time backward in-kernel
+(``μ_t = J_{t+1}^T μ_{t+1} + g_t``) so eq. 2.6 skips host ``aten::flip``.
+
 20 scan lanes need smaller tiles than 2×2: 20 × 32 × 16 × 4 B = 40 KiB
 before scan temps (~64 KiB shared). Chunk scan uses BLOCK_D=8.
 """
@@ -12,6 +15,7 @@ from __future__ import annotations
 
 import logging
 
+import torch
 import triton
 import triton.language as tl
 from torch import Tensor
@@ -19,7 +23,7 @@ from torch import Tensor
 from pararnn.kernels._fused_common import _load_state as _load_r
 from pararnn.kernels._fused_common import _store_state as _store_r
 from pararnn.kernels._scan_common import _load_j, _store_agg_j, _store_j, run_block_scan_triton
-from pararnn.kernels.precision import load_acc, store_acc
+from pararnn.kernels.precision import load_acc, store_acc, validate_cuda_tensors
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +31,8 @@ _BLOCK_T = 32
 _BLOCK_D = 16
 _CHUNK_D = 8
 _CHUNK_PAD = 64  # leaf: 64 × 32 = 2048. Past that, eager Blelloch on aggregates.
+_REV_BLOCK_D = 32
+
 
 
 @triton.jit
@@ -1219,3 +1225,125 @@ def _scan_block4_triton_impl(jac: Tensor, residual: Tensor) -> Tensor:
         name="scan_block4_triton",
         logger=log,
     )
+
+
+@triton.jit
+def _reverse_block4_kernel(
+    jac_ptr,
+    part_ptr,
+    out_ptr,
+    time,
+    d_h,
+    stride_jb,
+    stride_jt,
+    stride_jo,
+    stride_ji,
+    stride_jd,
+    stride_pb,
+    stride_pt,
+    stride_ps,
+    stride_pd,
+    stride_ob,
+    stride_ot,
+    stride_os,
+    stride_od,
+    BLOCK_D: tl.constexpr,
+):
+    """Eq. 2.6: ``μ_t = J_{t+1}^T μ_{t+1} + g_t`` with channelwise 4×4 ``J``.
+
+    ``jac`` layout ``[..., out, in, d]``. ``(J^T μ)_o = Σ_i J[i, o] μ_i``.
+    """
+    pid_b = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    dmask = offs_d < d_h
+    mu0 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    mu1 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    mu2 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    mu3 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    for t_rev in range(0, time):
+        t = time - 1 - t_rev
+        base_p = part_ptr + pid_b * stride_pb + t * stride_pt + offs_d * stride_pd
+        g0 = load_acc(base_p + 0 * stride_ps, dmask, 0.0)
+        g1 = load_acc(base_p + 1 * stride_ps, dmask, 0.0)
+        g2 = load_acc(base_p + 2 * stride_ps, dmask, 0.0)
+        g3 = load_acc(base_p + 3 * stride_ps, dmask, 0.0)
+        if t_rev > 0:
+            base_j = jac_ptr + pid_b * stride_jb + (t + 1) * stride_jt + offs_d * stride_jd
+            # J[out=i, in=o] * μ_i  →  (J^T μ)_o
+            j00 = load_acc(base_j + 0 * stride_jo + 0 * stride_ji, dmask, 0.0)
+            j10 = load_acc(base_j + 1 * stride_jo + 0 * stride_ji, dmask, 0.0)
+            j20 = load_acc(base_j + 2 * stride_jo + 0 * stride_ji, dmask, 0.0)
+            j30 = load_acc(base_j + 3 * stride_jo + 0 * stride_ji, dmask, 0.0)
+            j01 = load_acc(base_j + 0 * stride_jo + 1 * stride_ji, dmask, 0.0)
+            j11 = load_acc(base_j + 1 * stride_jo + 1 * stride_ji, dmask, 0.0)
+            j21 = load_acc(base_j + 2 * stride_jo + 1 * stride_ji, dmask, 0.0)
+            j31 = load_acc(base_j + 3 * stride_jo + 1 * stride_ji, dmask, 0.0)
+            j02 = load_acc(base_j + 0 * stride_jo + 2 * stride_ji, dmask, 0.0)
+            j12 = load_acc(base_j + 1 * stride_jo + 2 * stride_ji, dmask, 0.0)
+            j22 = load_acc(base_j + 2 * stride_jo + 2 * stride_ji, dmask, 0.0)
+            j32 = load_acc(base_j + 3 * stride_jo + 2 * stride_ji, dmask, 0.0)
+            j03 = load_acc(base_j + 0 * stride_jo + 3 * stride_ji, dmask, 0.0)
+            j13 = load_acc(base_j + 1 * stride_jo + 3 * stride_ji, dmask, 0.0)
+            j23 = load_acc(base_j + 2 * stride_jo + 3 * stride_ji, dmask, 0.0)
+            j33 = load_acc(base_j + 3 * stride_jo + 3 * stride_ji, dmask, 0.0)
+            g0 = g0 + j00 * mu0 + j10 * mu1 + j20 * mu2 + j30 * mu3
+            g1 = g1 + j01 * mu0 + j11 * mu1 + j21 * mu2 + j31 * mu3
+            g2 = g2 + j02 * mu0 + j12 * mu1 + j22 * mu2 + j32 * mu3
+            g3 = g3 + j03 * mu0 + j13 * mu1 + j23 * mu2 + j33 * mu3
+        mu0 = g0
+        mu1 = g1
+        mu2 = g2
+        mu3 = g3
+        base_o = out_ptr + pid_b * stride_ob + t * stride_ot + offs_d * stride_od
+        store_acc(base_o + 0 * stride_os, mu0, dmask)
+        store_acc(base_o + 1 * stride_os, mu1, dmask)
+        store_acc(base_o + 2 * stride_os, mu2, dmask)
+        store_acc(base_o + 3 * stride_os, mu3, dmask)
+
+
+def _reverse_scan_block4_triton_impl(jac: Tensor, partial: Tensor) -> Tensor:
+    """Native eq. 2.6 reverse for ``(B,T,4,4,d)`` — no host ``aten::flip``.
+
+    Public entry: ``pararnn::reverse_scan_block4``.
+    """
+    if jac.dim() != 5 or partial.dim() != 4:
+        raise ValueError(
+            f"reverse_scan_block4 needs jac (B,T,4,4,d) partial (B,T,4,d); "
+            f"got {tuple(jac.shape)} {tuple(partial.shape)}"
+        )
+    batch, time, n_out, n_in, d_h = jac.shape
+    if (n_out, n_in) != (4, 4) or partial.shape != (batch, time, 4, d_h):
+        raise ValueError(
+            f"reverse_scan_block4 shape mismatch jac {tuple(jac.shape)} "
+            f"partial {tuple(partial.shape)}"
+        )
+    if not jac.is_cuda or not partial.is_cuda:
+        raise RuntimeError("reverse_scan_block4_triton requires CUDA")
+    jac = jac.contiguous()
+    partial = partial.contiguous()
+    validate_cuda_tensors(jac, partial, name="reverse_scan_block4_triton")
+    out = torch.empty_like(partial)
+    n_dtiles = triton.cdiv(d_h, _REV_BLOCK_D)
+    _reverse_block4_kernel[(batch, n_dtiles)](
+        jac,
+        partial,
+        out,
+        time,
+        d_h,
+        *jac.stride(),
+        *partial.stride(),
+        *out.stride(),
+        BLOCK_D=_REV_BLOCK_D,
+    )
+    if log.isEnabledFor(logging.DEBUG):
+        log.debug(
+            "reverse_scan_block4_triton",
+            extra={
+                "batch": batch,
+                "seq_len": time,
+                "d_h": d_h,
+                "dtype": str(jac.dtype),
+            },
+        )
+    return out

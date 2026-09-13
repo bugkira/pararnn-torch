@@ -28,10 +28,17 @@ def cell_vjp(
     mu: Tensor,
     *,
     packed: bool,
+    wx: Tensor | None = None,
 ) -> tuple[Tensor | None, tuple[Tensor | None, ...]]:
-    """``(∇_x L, per-parameter grads)`` aligned with ``cell.parameters()``."""
-    maybe_check_packed_vjp_once(cell, h_prev, x, mu, packed=packed, vjp_fn=_cell_vjp_body)
-    return _cell_vjp_body(cell, h_prev, x, mu, packed=packed)
+    """``(∇_x L, per-parameter grads)`` aligned with ``cell.parameters()``.
+
+    ``wx``: optional precomputed input affine (CfC ``project_wx`` / ``W_x``)
+    so eq. 2.6 can share one GEMM with Jacobian rematerialize.
+    """
+    maybe_check_packed_vjp_once(
+        cell, h_prev, x, mu, packed=packed, vjp_fn=_cell_vjp_body, wx=wx
+    )
+    return _cell_vjp_body(cell, h_prev, x, mu, packed=packed, wx=wx)
 
 
 def _cell_vjp_body(
@@ -41,6 +48,7 @@ def _cell_vjp_body(
     mu: Tensor,
     *,
     packed: bool,
+    wx: Tensor | None = None,
 ) -> tuple[Tensor | None, tuple[Tensor | None, ...]]:
     if packed and isinstance(cell, ParaGRU) and cell.mix == "diag":
         return _gru_vjp(cell, h_prev, x, mu)
@@ -49,13 +57,14 @@ def _cell_vjp_body(
     if packed and isinstance(cell, ParaNLRU):
         return _nlru_vjp(cell, h_prev, x, mu)
     if packed and isinstance(cell, ParaCfC) and getattr(cell, "gate_mix", "input") == "input":
-        return _cfc_vjp(cell, h_prev, x, mu)
+        if getattr(cell, "update", "convex") in ("convex", "no_gate"):
+            return _cfc_vjp(cell, h_prev, x, mu, wx=wx)
     if packed and isinstance(cell, ParaLSTM):
-        return _lstm_vjp(cell, h_prev, x, mu)
+        return _lstm_vjp(cell, h_prev, x, mu, wx=wx)
     if packed and isinstance(cell, ParaSLSTM) and cell.mix == "diag":
-        return _slstm_vjp(cell, h_prev, x, mu)
+        return _slstm_vjp(cell, h_prev, x, mu, wx=wx)
     if packed and isinstance(cell, ParaSLSTM) and cell.mix == "head":
-        return _slstm_head_vjp(cell, h_prev, x, mu)
+        return _slstm_head_vjp(cell, h_prev, x, mu, wx=wx)
     if packed and getattr(cell, "jac_structure", None) == "m2rnn":
         return _m2rnn_vjp(cell, h_prev, x, mu)
     return _autograd_vjp(cell, h_prev, x, mu)
@@ -68,8 +77,11 @@ def uses_packed_vjp(cell: nn.Module) -> bool:
     if isinstance(cell, ParaNLRU):
         return True
     if isinstance(cell, ParaCfC):
-        # Packed softplus·Δt VJP covers gate_mix='input' only; diag_h uses Autograd.
-        return getattr(cell, "gate_mix", "input") == "input"
+        # Packed softplus·Δt VJP: gate_mix='input' + update in {convex, no_gate}.
+        return (
+            getattr(cell, "gate_mix", "input") == "input"
+            and getattr(cell, "update", "convex") in ("convex", "no_gate")
+        )
     if isinstance(cell, ParaLSTM):
         return True
     if getattr(cell, "jac_structure", None) == "m2rnn":
@@ -178,35 +190,43 @@ def _nlru_vjp(
 
 
 def _cfc_vjp(
-    cell: ParaCfC, h_prev: Tensor, x: Tensor, mu: Tensor
+    cell: ParaCfC,
+    h_prev: Tensor,
+    x: Tensor,
+    mu: Tensor,
+    *,
+    wx: Tensor | None = None,
 ) -> tuple[Tensor, tuple[Tensor | None, ...]]:
     """Eq. 2.6 cell VJP for ``ParaCfC`` (σ(-(soft·Δt+W_b(feat))); Δt last of ``x``)."""
     from pararnn.cells.para_cfc import _DT_EPS
     from pararnn.kernels.vjp_cfc import cfc_recurrence_vjp
 
     u = cell.clipped_u()
-    feat, _dt = split_cfc_input(x)
-    wx = cell.project_wx(x)
-    g_wx, g_u = cfc_recurrence_vjp(h_prev, wx, u, mu)
+    feat, dt = split_cfc_input(x)
+    if wx is None:
+        wx = cell.project_wx(x)
+    no_gate = getattr(cell, "update", "convex") == "no_gate"
+    raw_dt = x[..., -1]
+    g_wx, g_dt, g_u = cfc_recurrence_vjp(
+        h_prev,
+        wx,
+        dt.squeeze(-1),
+        u,
+        mu,
+        no_gate=no_gate,
+        raw_dt=raw_dt,
+        dt_eps=float(_DT_EPS),
+    )
     g_u = g_u * _clip_mask(cell.u, cell.max_recurrent_norm)
-    g_fc = g_wx[..., : 2 * cell.d_h]
-    g_dt_b = g_wx[..., 2 * cell.d_h : 3 * cell.d_h]
-    g_b = g_wx[..., 3 * cell.d_h :]
-    grad_feat_x, grad_w, grad_bias = _linear_vjp(cell.W_x, feat, g_fc)
-    grad_feat_b, grad_wb, grad_bb = _linear_vjp(cell.W_b, feat, g_b)
-    grad_feat = grad_feat_x + grad_feat_b
-    raw_dt = x[..., -1:]
-    grad_dt = g_dt_b.sum(dim=-1, keepdim=True) * (raw_dt >= _DT_EPS).to(dtype=g_dt_b.dtype)
-    grad_x = torch.cat((grad_feat, grad_dt), dim=-1)
+    grad_feat, grad_w, grad_bias = _linear_vjp(cell.W_xb, feat, g_wx)
+    grad_x = torch.cat((grad_feat, g_dt.unsqueeze(-1)), dim=-1)
     return _align_grads(
         cell,
         grad_x,
         {
             "u": g_u,
-            "W_x.weight": grad_w,
-            "W_x.bias": grad_bias,
-            "W_b.weight": grad_wb,
-            "W_b.bias": grad_bb,
+            "W_xb.weight": grad_w,
+            "W_xb.bias": grad_bias,
         },
     )
 
@@ -254,12 +274,18 @@ def _gru_head_vjp(
 
 
 def _lstm_vjp(
-    cell: ParaLSTM, state_prev: Tensor, x: Tensor, mu: Tensor
+    cell: ParaLSTM,
+    state_prev: Tensor,
+    x: Tensor,
+    mu: Tensor,
+    *,
+    wx: Tensor | None = None,
 ) -> tuple[Tensor, tuple[Tensor | None, ...]]:
     from pararnn.kernels.vjp_lstm import lstm_recurrence_vjp
 
     a_f, a_z, a_o, c_f, c_o = cell.clipped_recurrent()
-    wx = cell.W_x(x)
+    if wx is None:
+        wx = cell.W_x(x)
     g_wx, g_af, g_az, g_ao, g_cf, g_co = lstm_recurrence_vjp(
         state_prev, wx, a_f, a_z, a_o, c_f, c_o, mu
     )
@@ -286,12 +312,18 @@ def _lstm_vjp(
 
 
 def _slstm_vjp(
-    cell: ParaSLSTM, state_prev: Tensor, x: Tensor, mu: Tensor
+    cell: ParaSLSTM,
+    state_prev: Tensor,
+    x: Tensor,
+    mu: Tensor,
+    *,
+    wx: Tensor | None = None,
 ) -> tuple[Tensor, tuple[Tensor | None, ...]]:
     from pararnn.kernels.vjp_slstm import slstm_recurrence_vjp
 
     r = cell.clipped_r()
-    wx = cell.W_x(x)
+    if wx is None:
+        wx = cell.W_x(x)
     g_wx, g_r = slstm_recurrence_vjp(state_prev, wx, r, mu, cell.eps)
     g_r = g_r * _clip_mask(cell.R, cell.max_recurrent_norm)
     grad_x, grad_w, grad_b = _linear_vjp(cell.W_x, x, g_wx)
@@ -307,14 +339,20 @@ def _slstm_vjp(
 
 
 def _slstm_head_vjp(
-    cell: ParaSLSTM, state_prev: Tensor, x: Tensor, mu: Tensor
+    cell: ParaSLSTM,
+    state_prev: Tensor,
+    x: Tensor,
+    mu: Tensor,
+    *,
+    wx: Tensor | None = None,
 ) -> tuple[Tensor, tuple[Tensor | None, ...]]:
     """Eq. 2.6 cell VJP for ``ParaSLSTM(mix='head')`` (factorized ``∇R_head``)."""
     from pararnn.kernels.vjp_slstm import slstm_head_recurrence_vjp
 
     assert cell.n_heads is not None and cell.d_head is not None
     r = cell.clipped_r_head()
-    wx = cell.W_x(x)
+    if wx is None:
+        wx = cell.W_x(x)
     g_wx, g_r = slstm_head_recurrence_vjp(
         state_prev,
         wx,

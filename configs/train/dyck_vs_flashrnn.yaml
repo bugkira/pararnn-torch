@@ -4,7 +4,7 @@
 # mix=diag fused vs sequential FlashRNN — not the same cell.
 
 task: dyck1
-# Even length. T=64 → library Picard P=1 (slstm_auto_picard). Long enough
+# Even length. T=64 → library Picard P=3 (slstm_auto_picard envelope). Long enough
 # that CUDA-event step time is not noise; still a toy, not LM context.
 seq_len: 64
 batch: 32

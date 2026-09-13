@@ -170,7 +170,18 @@ def reverse_scan_block4(
     backend: str = "eager",
     cu_seqlens: Tensor | None = None,
 ) -> Tensor:
-    """Eq. 2.6 with 4×4 blocks: uses ``J^T`` (swap ``out``/``in``)."""
+    """Eq. 2.6 with 4×4 blocks: uses ``J^T`` (swap ``out``/``in``).
+
+    ``backend='triton'``: in-kernel reverse walk on CUDA (no host
+    ``aten::flip`` + forward scan). Ragged ``cu_seqlens`` stays on the
+    eager flip path.
+    """
+    if backend not in ("eager", "triton"):
+        raise ValueError(f"unknown scan backend {backend!r}")
+    if backend == "triton" and cu_seqlens is None:
+        from pararnn.kernels import reverse_scan_block4_triton
+
+        return reverse_scan_block4_triton(jac, partial)
     j_t = jac.transpose(-3, -2)
     j_rev = j_t.new_zeros(j_t.shape)
     j_rev[:, 1:] = j_t.flip(1)[:, :-1]

@@ -256,7 +256,13 @@ def _apply_carry_kernel(
     )
 
 
-def _incl_pad64(agg_j: Tensor, agg_r: Tensor) -> tuple[Tensor, Tensor]:
+def _incl_pad64(
+    agg_j: Tensor,
+    agg_r: Tensor,
+    *,
+    out_j: Tensor | None = None,
+    out_r: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
     """Inclusive scan of ``n_chunks ≤ CHUNK_PAD`` tile aggregates."""
     j = agg_j.contiguous()
     r = agg_r.contiguous()
@@ -264,8 +270,13 @@ def _incl_pad64(agg_j: Tensor, agg_r: Tensor) -> tuple[Tensor, Tensor]:
     if n_chunks > _CHUNK_PAD:
         raise ValueError(f"leaf chunk scan n_chunks={n_chunks} exceeds CHUNK_PAD={_CHUNK_PAD}")
     n_dtiles = (d_h + _BLOCK_D - 1) // _BLOCK_D
-    incl_j = j.new_empty(batch, n_chunks, d_h)
-    incl_r = r.new_empty(batch, n_chunks, d_h)
+    incl_j = out_j if out_j is not None else j.new_empty(batch, n_chunks, d_h)
+    incl_r = out_r if out_r is not None else r.new_empty(batch, n_chunks, d_h)
+    if incl_j.shape != (batch, n_chunks, d_h) or incl_r.shape != (batch, n_chunks, d_h):
+        raise ValueError(
+            f"_incl_pad64 out shape mismatch: want {(batch, n_chunks, d_h)}, "
+            f"got j={tuple(incl_j.shape)} r={tuple(incl_r.shape)}"
+        )
     _chunk_incl_kernel[(batch, n_dtiles)](
         j,
         r,
@@ -283,23 +294,30 @@ def _incl_pad64(agg_j: Tensor, agg_r: Tensor) -> tuple[Tensor, Tensor]:
     return incl_j, incl_r
 
 
-def scan_chunk_aggregates(agg_j: Tensor, agg_r: Tensor) -> Tensor:
+def scan_chunk_aggregates(
+    agg_j: Tensor, agg_r: Tensor, *, out: Tensor | None = None
+) -> Tensor:
     """Inclusive scan of diagonal tile aggregates along dim=1.
 
     ``agg_j`` / ``agg_r``: ``(batch, n_chunks, d_h)``. Returns ``incl_r``
     of the same shape (the r-component of the inclusive prefix).
+
+    When ``out`` is set, writes into that buffer (same shape) and returns it —
+    avoids an extra D2D ``.copy_`` at Newton call sites.
     """
     if agg_j.shape != agg_r.shape or agg_j.dim() != 3:
         raise ValueError("agg_j and agg_r must be (batch, n_chunks, d_h)")
     batch, n_chunks, d_h = agg_r.shape
+    if out is not None and out.shape != (batch, n_chunks, d_h):
+        raise ValueError(f"out shape {tuple(out.shape)} != {(batch, n_chunks, d_h)}")
     if n_chunks <= _CHUNK_PAD:
-        _, incl_r = _incl_pad64(agg_j, agg_r)
+        _, incl_r = _incl_pad64(agg_j, agg_r, out_r=out)
         return incl_r
 
     pad = _CHUNK_PAD
     n_super = (n_chunks + pad - 1) // pad
     incl_j = agg_j.new_empty(batch, n_chunks, d_h)
-    incl_r = agg_r.new_empty(batch, n_chunks, d_h)
+    incl_r = out if out is not None else agg_r.new_empty(batch, n_chunks, d_h)
     super_j = agg_j.new_empty(batch, n_super, d_h)
     super_r = agg_r.new_empty(batch, n_super, d_h)
     for s in range(n_super):

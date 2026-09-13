@@ -88,11 +88,13 @@ class NewtonConfig:
     coords : str
         ``"native"`` or ``"log"`` (ParaSLSTM LSE cell).
     chunk_len : int or None
-        Windowed solve length; ``None`` = full ``T``.
+        Windowed solve length; ``None`` = full ``T``. Streams ``W_x`` per
+        window (lean peak on ≤12 GiB long-T).
     picard_iters : int or None
-        ParaSLSTM warm-start depth ``P``; ``None`` = auto ``{1,3,5}``; ``0`` = zero-hidden.
-        On ``ParaM2RNN``, ``>=1`` selects frozen-``W`` warm-start
-        (``m2rnn_frozen_w_scan``); ``0`` / ``None`` keep App. A init.
+        ParaSLSTM warm-start depth ``P``; ``None`` = ``slstm_auto_picard(T)``
+        (envelope ``ceil(0.75 log2 T - 2)``, or ``P=3`` when windowed);
+        ``0`` = zero-hidden. On ``ParaM2RNN``, ``>=1`` selects frozen-``W``
+        warm-start (``m2rnn_frozen_w_scan``); ``0`` / ``None`` keep App. A init.
     picard_adapt : bool or None
         Auto-raise ``P`` on large residual when ``picard_iters`` was auto.
     picard_retry_atol : float or None
@@ -104,13 +106,16 @@ class NewtonConfig:
     scan_tile : str
         Fused/Triton tile algebra: ``"assoc"`` (default) | ``"seq"`` | Thomas variants.
     fused_time_loop : bool
-        Windowed fused walk with state carry (default ``False`` = global scan).
+        One fused walk over tiles with state carry (needs full ``W_x``+``S*``;
+        default ``False`` = global scan). Same residual class as
+        ``chunk_len=fused_window_len``.
     fused_window_len : int or None
         Window size when ``fused_time_loop`` (``32``/``64``/``128``; default ``64``).
     recompute : bool
         Rematerialize ``H*`` in backward (VRAM trade); default stores ``H*`` (IFT).
     fused_early_exit : bool
-        Host-sync early-stop inside fused ``K`` (experimental; needs ``residual_atol``).
+        GPU ``max|r_loc|`` early-stop inside fused ``K`` (experimental; needs
+        ``residual_atol``; one D2H per checked iter).
     verify_first_step : bool
         On a ``ParaRNN``, run :func:`pararnn.verify_agreement` once on the first
         Newton forward (smoke: shapes / device / dialect vs sequential τ).
@@ -139,12 +144,14 @@ class NewtonConfig:
     # native | log. log: ParaSLSTM LSE cell in (u, log n, m, h).
     coords: str = "native"
     # None = one Newton over T. int: sequential chunks; 64 from T=64 K=3 at d_h=256.
+    # Diag fused CUDA packs 128 windows into one walk (streamed W_x of pack·C).
     # Backward windows the eq. 2.6 reverse scan the same way (carry μ via ∇_{h0}).
     chunk_len: int | None = None
-    # None = auto P ∈ {1, 3, 5} from T for ParaSLSTM. Explicit 0 is zero-hidden.
-    # ParaM2RNN: >=1 → frozen-W (W=0) linear scan warm-start before Newton.
+    # None = slstm_auto_picard(T): ceil(0.75 log2 T - 2), or P=3 if windowed.
+    # Explicit 0 is zero-hidden. ParaM2RNN: >=1 → frozen-W warm-start.
     picard_iters: int | None = None
-    # None: retry P when picard_iters was auto. True/False force. Better initial guess.
+    # None: retry P when picard_iters was auto (climb to envelope, then +1).
+    # True/False force. Better initial guess.
     picard_adapt: bool | None = None
     # Retry next P if max|F| exceeds this (1e-3 = sequential-agreement band).
     # None: only residual_fail.
@@ -157,9 +164,12 @@ class NewtonConfig:
     # not Apple App. C. Default assoc until that bench prefers Thomas.
     scan_tile: str = "assoc"
     # True: one fused launch walks T tiles with solved-state carry (windowed
-    # Newton, same residual as chunk_len=window). False: global two-level
-    # scan. vs global assoc is a different residual, not a lost m_t. Default
-    # False: sequential agreement uses the global solve.
+    # Newton, same residual as chunk_len=window). Needs full W_x + S* in HBM
+    # (~2.3 GiB fwd @131k B=2 d_h=256 on 3060). False: global two-level scan.
+    # vs global assoc is a different residual, not a lost m_t. Default False:
+    # sequential agreement uses the global solve. For ≤12 GiB long-T train
+    # prefer chunk_len (streamed pack·C W_x, ~1.4 GiB same shape). Backward uses the
+    # same window for eq. 2.6 (``_eq26_vjp_chunked``), matching ``chunk_len``.
     fused_time_loop: bool = False
     # None: FUSED_WINDOW_DEFAULT (64) when fused_time_loop. 32 trips
     # newton_residual_high (~8e-2) at T=1024 d_h=256 P=3; 64 matched assoc
@@ -167,16 +177,17 @@ class NewtonConfig:
     fused_window_len: int | None = None
     # False (Level 1): IFT saves H* on the Autograd Function; 0 extra FLOPs
     # (Danieli et al. eq. 2.6). True (Level 2): drop H* from save_for_backward
-    # and rematerialize via a second Newton forward in backward — for ultra-long
-    # train T (≳64k…128k) when VRAM of S* is the limiter; sketch +15–20% FLOPs
-    # / −70–80% of the Function-held trajectory (this repo IDEAS). Prefer outer
-    # ``torch.utils.checkpoint`` on short T; combine both only if measured.
+    # and rematerialize in backward. With ``chunk_len`` / ``fused_time_loop``,
+    # remat is per window (peak O(C)); unchunked remats the full trajectory.
+    # Prefer for ultra-long train T (≳64k…128k). Sketch +15–20% FLOPs unchunked
+    # / about 2× windowed Newton FLOPs when rematting carries + reverse tiles.
     recompute: bool = False
     # False (default): fused Alg. 1 always runs ``max_iters`` (train / DDP /
-    # compile-safe fixed K). True: after each fused Newton step, host-sync
-    # ``max|F|`` and stop when ``< residual_atol``. Experimental — variable K
-    # straggles multi-GPU and breaks CUDA-graph assumptions; use for inference
-    # ablations / residual curves. Requires ``residual_atol``; rejects
+    # compile-safe fixed K). True: after each fused cell+J kernel, GPU-reduce
+    # ``max|r_loc|`` and stop before the scan/ω update when ``< residual_atol``
+    # (one D2H sync per checked iter for the Python break). Experimental —
+    # variable K straggles multi-GPU and breaks CUDA-graph assumptions; use for
+    # inference ablations / residual curves. Requires ``residual_atol``; rejects
     # ``fused_time_loop``. Eager already early-stops via ``residual_atol`` alone.
     fused_early_exit: bool = False
     # Opt-in numerics smoke on ParaRNN: first Newton forward calls

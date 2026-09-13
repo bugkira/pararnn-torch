@@ -74,10 +74,13 @@ Liquid-style CfC brick; Δt is the last channel of `x`. Spec (fidelity
 ```python
 from pararnn import ParaCfC
 
-cfc = ParaRNN(ParaCfC(257, 256), device=device)  # 256 features + Δt
+cell = ParaCfC(257, 256)  # timescale_init="auto" (log-uniform W_b.bias)
+cfc = ParaRNN(cell, device=device)  # 256 features + Δt
 feat = torch.randn(4, 128, 256, device=device)
 dt = 0.05 + torch.rand(4, 128, 1, device=device)
-y = cfc(torch.cat((feat, dt), dim=-1))
+x = torch.cat((feat, dt), dim=-1)
+cell.configure_timescales(x=x)  # Nyquist…horizon from Δt
+y = cfc(x)
 ```
 
 ## ParaHopfield

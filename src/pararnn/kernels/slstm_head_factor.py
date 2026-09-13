@@ -14,10 +14,11 @@ from pararnn.layout import SLSTM_SLOTS
 
 
 def _maximum_subgrad_left(left: Tensor, right: Tensor) -> Tensor:
-    """∂maximum(left, right)/∂left. Ties split 0.5."""
-    gt = (left > right).to(dtype=left.dtype)
-    eq = (left == right).to(dtype=left.dtype)
-    return gt + 0.5 * eq
+    """∂maximum(left, right)/∂left. Ties split 0.5.
+
+    Mask arithmetic stays in ``left.dtype`` (no float32 ``where`` promote).
+    """
+    return (left > right).to(left.dtype) + 0.5 * (left == right).to(left.dtype)
 
 
 def _mix(h: Tensor, r: Tensor) -> Tensor:

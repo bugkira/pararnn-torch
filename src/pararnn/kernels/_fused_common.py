@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 
 import torch
 import triton
 import triton.language as tl
 from torch import Tensor
+from triton.language.extra.cuda.libdevice import log1p as _nv_log1p
 from triton.language.extra.cuda.libdevice import tanh as _nv_tanh
 
 from pararnn.kernels.precision import load_acc, store_acc
@@ -18,6 +18,12 @@ from pararnn.kernels.precision import load_acc, store_acc
 def _tanh(x):
     """CUDA libdevice tanh — same family as torch.tanh."""
     return _nv_tanh(x)
+
+
+@triton.jit
+def _softplus(x):
+    """Softplus with threshold 20 — matches ``F.softplus``; ``log1p(exp)`` keeps fp32 tails."""
+    return tl.where(x > 20.0, x, _nv_log1p(tl.exp(x)))
 
 
 @triton.jit
@@ -216,20 +222,29 @@ def log_fused_iter(
 
 
 def fused_early_exit_hit(
-    residual_fn: Callable[[Tensor], float] | None,
+    r_loc: Tensor,
     early_exit_atol: float | None,
-    states: Tensor,
     *,
     iters_done_out: list[int] | None,
     it: int,
+    residual_history: list[float] | None = None,
 ) -> bool:
-    """Host ``max|F|`` check after a fused Newton step. Opt-in experimental path."""
-    if residual_fn is None or early_exit_atol is None:
+    """GPU ``max|·|`` reduce + one D2H for the Python ``break``.
+
+    ``r_loc`` may be a full residual / scanned buffer or a compact per-tile
+    ``max|F|`` tensor. Call after the cell+Jacobian work and before the ``ω``
+    update. ``iters_done_out`` records updates already applied (``it``).
+    """
+    if early_exit_atol is None and residual_history is None:
         return False
-    if float(residual_fn(states)) < float(early_exit_atol):
+    max_res = r_loc.detach().float().abs().amax()
+    max_res_f = float(max_res.item())
+    if residual_history is not None:
+        residual_history.append(max_res_f)
+    if early_exit_atol is not None and max_res_f < float(early_exit_atol):
         if iters_done_out is not None:
             iters_done_out.clear()
-            iters_done_out.append(it + 1)
+            iters_done_out.append(int(it))
         return True
     return False
 

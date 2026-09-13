@@ -7,14 +7,15 @@ on the PyTorch cell + scan path. ``log_coords`` / Picard are ParaSLSTM.
 ``chunk_len`` stays a Python loop.
 
 Default path is ``pararnn::newton_*_fused`` custom ops (fixed ``max_iters``).
-``residual_fn`` + ``early_exit_atol`` bypass the custom op and call the impl
-directly (experimental ``NewtonConfig.fused_early_exit``).
+``early_exit_atol`` bypasses the custom op and calls the impl directly
+(experimental ``NewtonConfig.fused_early_exit``): GPU ``max|F|`` (per-tile
+reduce on the recompute path, or ``r_loc`` where still materialized) plus
+one D2H per checked iter.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
+import torch
 from torch import Tensor, nn
 
 from pararnn.cells.para_cfc import ParaCfC
@@ -41,8 +42,10 @@ def fused_newton(
     cu_seqlens: Tensor | None = None,
     block_table: Tensor | None = None,
     early_exit_atol: float | None = None,
-    residual_fn: Callable[[Tensor], float] | None = None,
+    residual_history: list[float] | None = None,
     iters_done_out: list[int] | None = None,
+    dt: Tensor | None = None,
+    residual_max_out: list[float | Tensor] | None = None,
 ) -> Tensor:
     """Run fused Alg. 1 for supported cells (diag GRU/LSTM/sLSTM, head GRU).
 
@@ -68,8 +71,12 @@ def fused_newton(
         Packed-time offsets (diag GRU / supported paths only).
     block_table : Tensor or None, default=None
         Optional sequence remap (diag paths).
-    early_exit_atol, residual_fn, iters_done_out
-        Experimental early-exit (diag only).
+    early_exit_atol, residual_history, iters_done_out
+        Experimental early-exit (diag only): GPU ``max|F|`` from ``r_loc``.
+    residual_max_out
+        When set on ParaCfC / diag ParaSLSTM, append final ``max |F(H*)|``
+        (0-d CUDA tensor for SLSTM) and bypass the custom op (same path as
+        early-exit).
 
     Returns
     -------
@@ -83,7 +90,7 @@ def fused_newton(
         GRU with ``cu_seqlens`` or ``fused_early_exit``).
     """
     require_fused_triton()
-    early = residual_fn is not None and early_exit_atol is not None
+    early = early_exit_atol is not None
     if isinstance(cell, (ParaNLRU, ParaCfC, ParaTitans)):
         if log_coords:
             raise TypeError("fused log coords is ParaSLSTM only")
@@ -109,7 +116,7 @@ def fused_newton(
                     cu_seqlens=cu_seqlens,
                     block_table=block_table,
                     early_exit_atol=early_exit_atol,
-                    residual_fn=residual_fn,
+                    residual_history=residual_history,
                     iters_done_out=iters_done_out,
                 )
             from pararnn.kernels.custom_ops import newton_titans_fused
@@ -125,31 +132,39 @@ def fused_newton(
                 omega=omega,
             )
         if isinstance(cell, ParaCfC):
-            if early:
+            no_gate = getattr(cell, "update", "convex") == "no_gate"
+            if dt is None:
+                raise TypeError("fused ParaCfC needs dt=(B,T) separate from wx=(B,T,3*d_h)")
+            if early or residual_max_out is not None:
                 from pararnn.kernels.newton_cfc import _newton_cfc_fused_impl
 
                 return _newton_cfc_fused_impl(
                     wx,
                     u,
+                    dt,
                     max_iters=max_iters,
                     omega=omega,
                     h0=h0,
                     cu_seqlens=cu_seqlens,
                     block_table=block_table,
                     early_exit_atol=early_exit_atol,
-                    residual_fn=residual_fn,
+                    residual_history=residual_history,
                     iters_done_out=iters_done_out,
+                    no_gate=no_gate,
+                    residual_max_out=residual_max_out,
                 )
             from pararnn.kernels.custom_ops import newton_cfc_fused
 
             return newton_cfc_fused(
                 wx,
                 u,
+                dt,
                 h0,
                 cu_seqlens,
                 block_table,
                 max_iters=max_iters,
                 omega=omega,
+                no_gate=no_gate,
             )
         if early:
             from pararnn.kernels.newton_nlru import _newton_nlru_fused_impl
@@ -163,7 +178,7 @@ def fused_newton(
                 cu_seqlens=cu_seqlens,
                 block_table=block_table,
                 early_exit_atol=early_exit_atol,
-                residual_fn=residual_fn,
+                residual_history=residual_history,
                 iters_done_out=iters_done_out,
             )
         from pararnn.kernels.custom_ops import newton_nlru_fused
@@ -236,7 +251,7 @@ def fused_newton(
                 cu_seqlens=cu_seqlens,
                 block_table=block_table,
                 early_exit_atol=early_exit_atol,
-                residual_fn=residual_fn,
+                residual_history=residual_history,
                 iters_done_out=iters_done_out,
             )
         from pararnn.kernels.custom_ops import newton_gru_fused
@@ -277,7 +292,7 @@ def fused_newton(
                 h0=h0,
                 block_table=block_table,
                 early_exit_atol=early_exit_atol,
-                residual_fn=residual_fn,
+                residual_history=residual_history,
                 iters_done_out=iters_done_out,
             )
         from pararnn.kernels.custom_ops import newton_lstm_fused
@@ -336,18 +351,60 @@ def fused_newton(
         if cell.mix != "diag":
             raise TypeError(f"fused Newton is mix='diag'|'head' only; got mix={cell.mix!r}")
         from pararnn.solvers.slstm_picard import (
+            slstm_frozen_gate_scan,
             slstm_picard_init,
-            slstm_zero_hidden_init,
         )
+        from pararnn.solvers.newton.config import FUSED_WINDOW_DEFAULT, FUSED_WINDOW_LENS
 
         h0_init = h0
         if block_table is not None and h0 is not None:
             h0_init = h0.index_select(0, block_table.long())
-        if picard_iters:
-            states = slstm_picard_init(cell, wx, h0=h0_init, n_picard=picard_iters)
+        # One trajectory buffer: Picard / zero-hidden write in place; Newton
+        # overwrites the same storage (no second full-T clone).
+        batch, time, four_d = wx.shape
+        d_h = four_d // 4
+        from pararnn.layout import SLSTM_SLOTS
+
+        states = wx.new_empty(batch, time, SLSTM_SLOTS, d_h)
+        # Embed Picard inside the leaf / window walk when we can do one launch
+        # (FTL, or a single window length). Early-exit / residual rails keep
+        # host Picard + multi-launch Newton.
+        win = None
+        if fused_time_loop:
+            win = (
+                int(fused_window_len)
+                if fused_window_len is not None
+                else FUSED_WINDOW_DEFAULT
+            )
+        early = early_exit_atol is not None
+        embed_picard = (
+            not log_coords
+            and not early
+            and residual_max_out is None
+            and residual_history is None
+            and (
+                fused_time_loop
+                or (time in FUSED_WINDOW_LENS and int(picard_iters) >= 0)
+            )
+        )
+        n_picard_walk: int | None
+        if embed_picard:
+            n_picard_walk = int(picard_iters)
         else:
-            states = slstm_zero_hidden_init(wx, eps=cell.eps, h0=h0_init)
-        if early:
+            n_picard_walk = None
+            if picard_iters:
+                slstm_picard_init(
+                    cell,
+                    wx,
+                    h0=h0_init,
+                    n_picard=picard_iters,
+                    chunk_len=win,
+                    out=states,
+                )
+            else:
+                slstm_frozen_gate_scan(wx, eps=cell.eps, h0=h0_init, out=states)
+        if early or residual_max_out is not None or not torch.compiler.is_compiling():
+            # Eager: in-place on the Picard buffer (custom_op forbids aliasing returns).
             from pararnn.kernels.newton_slstm import _newton_slstm_fused_impl
 
             return _newton_slstm_fused_impl(
@@ -364,11 +421,26 @@ def fused_newton(
                 time_loop=fused_time_loop,
                 window_len=0 if fused_window_len is None else int(fused_window_len),
                 early_exit_atol=early_exit_atol,
-                residual_fn=residual_fn,
+                residual_history=residual_history,
                 iters_done_out=iters_done_out,
+                residual_max_out=residual_max_out,
+                n_picard=n_picard_walk,
             )
         from pararnn.kernels.custom_ops import newton_slstm_fused
 
+        # Compile path: host Picard still (custom_op has no n_picard yet).
+        if embed_picard:
+            if picard_iters:
+                slstm_picard_init(
+                    cell,
+                    wx,
+                    h0=h0_init,
+                    n_picard=picard_iters,
+                    chunk_len=win,
+                    out=states,
+                )
+            else:
+                slstm_frozen_gate_scan(wx, eps=cell.eps, h0=h0_init, out=states)
         return newton_slstm_fused(
             wx,
             cell.clipped_r(),

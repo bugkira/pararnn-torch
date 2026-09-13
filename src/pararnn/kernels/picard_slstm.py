@@ -32,11 +32,287 @@ from pararnn.layout import (
 
 log = logging.getLogger(__name__)
 
-# 3 scan lanes (j, n, c) x 128 x 16 x 4 B = 24 KiB plus max-plus temps.
+# Legacy two-level tiles (kept for the parallel fallback path).
 _BLOCK_T = 128
 _BLOCK_D = 16
 _CHUNK_PAD = 128  # 128 * 128 = 16384. 3 lanes × 128 × 16 × 4 B = 24 KiB.
 _NEG_INF = -1.0e30
+# Serial mega-fuse: one program per (batch, d-tile) walks T in registers.
+_SERIAL_BLOCK_D = 32
+# Windowed Picard: tile length (paper C≤128). Scratch h is O(C), not O(T).
+_PICARD_TILE = 128
+_PICARD_TILE_D = 32
+
+
+@triton.jit
+def _picard_diag_all_tiles_kernel(
+    wx_ptr,
+    r_ptr,
+    h0_ptr,
+    h_prev_ptr,
+    h_curr_ptr,
+    out_ptr,
+    time,
+    d_h,
+    eps,
+    n_picard,
+    tile,
+    stride_wb,
+    stride_wt,
+    stride_wd,
+    stride_rd,
+    stride_h0b,
+    stride_h0s,
+    stride_h0d,
+    stride_hpb,
+    stride_hpt,
+    stride_hpd,
+    stride_hcb,
+    stride_hct,
+    stride_hcd,
+    stride_ob,
+    stride_ot,
+    stride_os,
+    stride_od,
+    SLOT_C: tl.constexpr,
+    SLOT_N: tl.constexpr,
+    SLOT_M: tl.constexpr,
+    SLOT_H: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """One launch: all tiles × ``1+n_picard`` passes; Rh fused; carry in regs."""
+    pid_b = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    dmask = offs_d < d_h
+    r_i = load_acc(r_ptr + 0 * stride_rd + offs_d, dmask, 0.0)
+    r_f = load_acc(r_ptr + 1 * stride_rd + offs_d, dmask, 0.0)
+    r_z = load_acc(r_ptr + 2 * stride_rd + offs_d, dmask, 0.0)
+    r_o = load_acc(r_ptr + 3 * stride_rd + offs_d, dmask, 0.0)
+    c = load_acc(
+        h0_ptr + pid_b * stride_h0b + SLOT_C * stride_h0s + offs_d * stride_h0d,
+        dmask,
+        0.0,
+    )
+    n = load_acc(
+        h0_ptr + pid_b * stride_h0b + SLOT_N * stride_h0s + offs_d * stride_h0d,
+        dmask,
+        0.0,
+    )
+    m = load_acc(
+        h0_ptr + pid_b * stride_h0b + SLOT_M * stride_h0s + offs_d * stride_h0d,
+        dmask,
+        0.0,
+    )
+    h_carry = load_acc(
+        h0_ptr + pid_b * stride_h0b + SLOT_H * stride_h0s + offs_d * stride_h0d,
+        dmask,
+        0.0,
+    )
+    n_passes = n_picard + 1
+    for t0 in range(0, time, tile):
+        rem = time - t0
+        tile_len = tl.minimum(tile, rem)
+        c_b = c
+        n_b = n
+        m_b = m
+        h_b = h_carry
+        h = h_carry
+        c = c_b
+        n = n_b
+        m = m_b
+        for ti in range(0, tile_len):
+            t = t0 + ti
+            base = wx_ptr + pid_b * stride_wb + t * stride_wt
+            z_i = load_acc(base + offs_d * stride_wd, dmask, 0.0)
+            z_f = load_acc(base + (offs_d + d_h) * stride_wd, dmask, 0.0)
+            z_z = load_acc(base + (offs_d + 2 * d_h) * stride_wd, dmask, 0.0)
+            z_o = load_acc(base + (offs_d + 3 * d_h) * stride_wd, dmask, 0.0)
+            m_new = tl.maximum(z_f + m, z_i)
+            i_t = tl.exp(z_i - m_new)
+            f_t = tl.exp(z_f + m - m_new)
+            z = _nv_tanh(z_z)
+            n_new = f_t * n + i_t
+            c_new = f_t * c + i_t * z
+            o = tl.sigmoid(z_o)
+            h = o * (c_new / (n_new + eps))
+            c = c_new
+            n = n_new
+            m = m_new
+            store_acc(
+                h_prev_ptr + pid_b * stride_hpb + ti * stride_hpt + offs_d * stride_hpd,
+                h,
+                dmask,
+            )
+            if n_passes == 1:
+                base_o = out_ptr + pid_b * stride_ob + t * stride_ot + offs_d * stride_od
+                store_acc(base_o + SLOT_C * stride_os, c, dmask)
+                store_acc(base_o + SLOT_N * stride_os, n, dmask)
+                store_acc(base_o + SLOT_M * stride_os, m, dmask)
+                store_acc(base_o + SLOT_H * stride_os, h, dmask)
+        for p in range(1, n_passes):
+            c = c_b
+            n = n_b
+            m = m_b
+            last = p == n_picard
+            # Odd p: read h_prev → write h_curr; even p: swap roles (no copy).
+            src_is_prev = (p & 1) == 1
+            for ti in range(0, tile_len):
+                t = t0 + ti
+                if ti == 0:
+                    h_prev = h_b
+                elif src_is_prev:
+                    h_prev = load_acc(
+                        h_prev_ptr
+                        + pid_b * stride_hpb
+                        + (ti - 1) * stride_hpt
+                        + offs_d * stride_hpd,
+                        dmask,
+                        0.0,
+                    )
+                else:
+                    h_prev = load_acc(
+                        h_curr_ptr
+                        + pid_b * stride_hcb
+                        + (ti - 1) * stride_hct
+                        + offs_d * stride_hcd,
+                        dmask,
+                        0.0,
+                    )
+                base = wx_ptr + pid_b * stride_wb + t * stride_wt
+                z_i = load_acc(base + offs_d * stride_wd, dmask, 0.0) + r_i * h_prev
+                z_f = load_acc(base + (offs_d + d_h) * stride_wd, dmask, 0.0) + r_f * h_prev
+                z_z = load_acc(base + (offs_d + 2 * d_h) * stride_wd, dmask, 0.0) + r_z * h_prev
+                z_o = load_acc(base + (offs_d + 3 * d_h) * stride_wd, dmask, 0.0) + r_o * h_prev
+                m_new = tl.maximum(z_f + m, z_i)
+                i_t = tl.exp(z_i - m_new)
+                f_t = tl.exp(z_f + m - m_new)
+                z = _nv_tanh(z_z)
+                n_new = f_t * n + i_t
+                c_new = f_t * c + i_t * z
+                o = tl.sigmoid(z_o)
+                h = o * (c_new / (n_new + eps))
+                c = c_new
+                n = n_new
+                m = m_new
+                if src_is_prev:
+                    store_acc(
+                        h_curr_ptr
+                        + pid_b * stride_hcb
+                        + ti * stride_hct
+                        + offs_d * stride_hcd,
+                        h,
+                        dmask,
+                    )
+                else:
+                    store_acc(
+                        h_prev_ptr
+                        + pid_b * stride_hpb
+                        + ti * stride_hpt
+                        + offs_d * stride_hpd,
+                        h,
+                        dmask,
+                    )
+                if last:
+                    base_o = out_ptr + pid_b * stride_ob + t * stride_ot + offs_d * stride_od
+                    store_acc(base_o + SLOT_C * stride_os, c, dmask)
+                    store_acc(base_o + SLOT_N * stride_os, n, dmask)
+                    store_acc(base_o + SLOT_M * stride_os, m, dmask)
+                    store_acc(base_o + SLOT_H * stride_os, h, dmask)
+        h_carry = h
+
+
+@triton.jit
+def _frozen_gate_serial_kernel(
+    pre_ptr,
+    h0_ptr,
+    out_ptr,
+    h_prev_ptr,
+    r_ptr,
+    time,
+    d_h,
+    eps,
+    stride_pb,
+    stride_pt,
+    stride_pd,
+    stride_h0b,
+    stride_h0s,
+    stride_h0d,
+    stride_ob,
+    stride_ot,
+    stride_os,
+    stride_od,
+    stride_hpb,
+    stride_hpt,
+    stride_hpd,
+    stride_rd,
+    SLOT_C: tl.constexpr,
+    SLOT_N: tl.constexpr,
+    SLOT_M: tl.constexpr,
+    SLOT_H: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    USE_RH: tl.constexpr,
+):
+    """Frozen-gate ``(c,n,m,h)`` in one launch: serial ``t``, write final state only.
+
+    ``USE_RH``: ``pre`` is raw ``wx``; gates get ``+ R ⊙ h_prev[t]`` (shifted hidden).
+    """
+    pid_b = tl.program_id(0)
+    pid_d = tl.program_id(1)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    dmask = offs_d < d_h
+    m = load_acc(
+        h0_ptr + pid_b * stride_h0b + SLOT_M * stride_h0s + offs_d * stride_h0d,
+        dmask,
+        0.0,
+    )
+    n = load_acc(
+        h0_ptr + pid_b * stride_h0b + SLOT_N * stride_h0s + offs_d * stride_h0d,
+        dmask,
+        0.0,
+    )
+    c = load_acc(
+        h0_ptr + pid_b * stride_h0b + SLOT_C * stride_h0s + offs_d * stride_h0d,
+        dmask,
+        0.0,
+    )
+    if USE_RH:
+        r_i = load_acc(r_ptr + 0 * stride_rd + offs_d, dmask, 0.0)
+        r_f = load_acc(r_ptr + 1 * stride_rd + offs_d, dmask, 0.0)
+        r_z = load_acc(r_ptr + 2 * stride_rd + offs_d, dmask, 0.0)
+        r_o = load_acc(r_ptr + 3 * stride_rd + offs_d, dmask, 0.0)
+    for t in range(0, time):
+        base = pre_ptr + pid_b * stride_pb + t * stride_pt
+        z_i = load_acc(base + offs_d * stride_pd, dmask, 0.0)
+        z_f = load_acc(base + (offs_d + d_h) * stride_pd, dmask, 0.0)
+        z_z = load_acc(base + (offs_d + 2 * d_h) * stride_pd, dmask, 0.0)
+        z_o = load_acc(base + (offs_d + 3 * d_h) * stride_pd, dmask, 0.0)
+        if USE_RH:
+            hp = load_acc(
+                h_prev_ptr + pid_b * stride_hpb + t * stride_hpt + offs_d * stride_hpd,
+                dmask,
+                0.0,
+            )
+            z_i = z_i + r_i * hp
+            z_f = z_f + r_f * hp
+            z_z = z_z + r_z * hp
+            z_o = z_o + r_o * hp
+        m_new = tl.maximum(z_f + m, z_i)
+        i_t = tl.exp(z_i - m_new)
+        f_t = tl.exp(z_f + m - m_new)
+        z = _nv_tanh(z_z)
+        n_new = f_t * n + i_t
+        c_new = f_t * c + i_t * z
+        o = tl.sigmoid(z_o)
+        h = o * (c_new / (n_new + eps))
+        base_o = out_ptr + pid_b * stride_ob + t * stride_ot + offs_d * stride_od
+        store_acc(base_o + SLOT_C * stride_os, c_new, dmask)
+        store_acc(base_o + SLOT_N * stride_os, n_new, dmask)
+        store_acc(base_o + SLOT_M * stride_os, m_new, dmask)
+        store_acc(base_o + SLOT_H * stride_os, h, dmask)
+        m = m_new
+        n = n_new
+        c = c_new
 
 
 @triton.jit
@@ -564,8 +840,20 @@ def frozen_gate_scan_triton(
     *,
     eps: float,
     h0: Tensor | None = None,
+    out: Tensor | None = None,
+    r: Tensor | None = None,
+    h_prev: Tensor | None = None,
 ) -> Tensor:
-    """CUDA twin of ``slstm_frozen_gate_scan``. ``pre`` is ``(B, T, 4 d_h)``."""
+    """CUDA twin of ``slstm_frozen_gate_scan``. ``pre`` is ``(B, T, 4 d_h)``.
+
+    Default path is a single serial-in-``t`` kernel (mega-fuse): ``(m,n,c,h)``
+    stay in registers; only the final state hits HBM. The older two-level
+    ``_m_*`` / ``_nc_*`` parallel scan remains as ``frozen_gate_scan_triton_parallel``.
+
+    ``out`` : optional ``(B, T, 4, d_h)`` written in-place (Picard buffer reuse).
+    ``r`` / ``h_prev`` : when both set, ``pre`` is raw ``wx`` and gates get
+    ``+ R ⊙ h_prev`` in-kernel (global Picard; no host ``work`` buffer).
+    """
     pre = pre.contiguous()
     batch, time, four_d = pre.shape
     if four_d % 4 != 0:
@@ -579,7 +867,265 @@ def frozen_gate_scan_triton(
             raise ValueError(f"h0 shape {tuple(h0.shape)} != {(batch, SLSTM_SLOTS, d_h)}")
         if h0.dtype != pre.dtype:
             h0 = h0.to(dtype=pre.dtype)
-    validate_cuda_tensors(pre, h0, name="frozen_gate_scan_triton")
+    use_rh = r is not None or h_prev is not None
+    if use_rh:
+        if r is None or h_prev is None:
+            raise ValueError("frozen_gate_scan_triton: r and h_prev must be set together")
+        r = r.contiguous()
+        h_prev = h_prev.contiguous()
+        if r.shape != (SLSTM_SLOTS, d_h):
+            raise ValueError(f"r shape {tuple(r.shape)} != {(SLSTM_SLOTS, d_h)}")
+        if h_prev.shape != (batch, time, d_h):
+            raise ValueError(
+                f"h_prev shape {tuple(h_prev.shape)} != {(batch, time, d_h)}"
+            )
+        if h_prev.dtype != pre.dtype:
+            raise ValueError(f"h_prev dtype {h_prev.dtype} != pre dtype {pre.dtype}")
+        validate_cuda_tensors(pre, h0, r, h_prev, name="frozen_gate_scan_triton")
+        rh_hpb, rh_hpt, rh_hpd = h_prev.stride()
+        rh_rd = r.stride(0)
+    else:
+        validate_cuda_tensors(pre, h0, name="frozen_gate_scan_triton")
+        # Unused when ``USE_RH=False`` (DCE); no extra alloc on the hot path.
+        r = pre
+        h_prev = pre
+        rh_hpb = rh_hpt = rh_hpd = rh_rd = 0
+    if out is None:
+        out = pre.new_empty(batch, time, SLSTM_SLOTS, d_h)
+    else:
+        if out.shape != (batch, time, SLSTM_SLOTS, d_h):
+            raise ValueError(
+                f"out shape {tuple(out.shape)} != {(batch, time, SLSTM_SLOTS, d_h)}"
+            )
+        if out.dtype != pre.dtype:
+            raise ValueError(f"out dtype {out.dtype} != pre dtype {pre.dtype}")
+        # Keep the caller's storage (windowed Picard writes into ``states[:, t0:t1]``).
+    n_dtiles = triton.cdiv(d_h, _SERIAL_BLOCK_D)
+    _frozen_gate_serial_kernel[(batch, n_dtiles)](
+        pre,
+        h0,
+        out,
+        h_prev,
+        r,
+        time,
+        d_h,
+        float(eps),
+        *pre.stride(),
+        *h0.stride(),
+        *out.stride(),
+        rh_hpb,
+        rh_hpt,
+        rh_hpd,
+        rh_rd,
+        SLOT_C=SLSTM_CELL,
+        SLOT_N=SLSTM_NORMALIZER,
+        SLOT_M=SLSTM_STABILIZER,
+        SLOT_H=SLSTM_HIDDEN,
+        BLOCK_D=_SERIAL_BLOCK_D,
+        USE_RH=use_rh,
+    )
+    if not torch.compiler.is_compiling() and log.isEnabledFor(logging.DEBUG):
+        log.debug(
+            "frozen_gate_scan_triton",
+            extra={
+                "seq_len": time,
+                "batch": batch,
+                "d_h": d_h,
+                "path": "serial_rh" if use_rh else "serial",
+            },
+        )
+    return out
+
+
+def picard_diag_windowed_triton(
+    wx: Tensor,
+    r: Tensor,
+    *,
+    eps: float,
+    n_picard: int,
+    h0: Tensor | None = None,
+    chunk_len: int = _PICARD_TILE,
+    out: Tensor | None = None,
+) -> Tensor:
+    """Windowed Picard for ``mix='diag'``: **one** Triton launch over all tiles.
+
+    Each tile runs ``1 + n_picard`` fused Rh passes; ``h`` scratch is ``O(C)``;
+    full state is written on the last pass per tile. Carry stays in registers.
+    """
+    wx = wx.contiguous()
+    batch, time, four_d = wx.shape
+    if four_d % 4 != 0:
+        raise ValueError(f"wx last dim {four_d} is not 4 * d_h")
+    d_h = four_d // 4
+    if n_picard < 0:
+        raise ValueError(f"n_picard must be >= 0, got {n_picard!r}")
+    if chunk_len < 1:
+        raise ValueError(f"chunk_len must be >= 1, got {chunk_len!r}")
+    r = r.contiguous()
+    if r.shape != (SLSTM_SLOTS, d_h):
+        raise ValueError(f"r shape {tuple(r.shape)} != {(SLSTM_SLOTS, d_h)}")
+    if h0 is None:
+        h0_buf = wx.new_zeros(batch, SLSTM_SLOTS, d_h)
+    else:
+        h0_buf = h0.contiguous()
+        if h0_buf.shape != (batch, SLSTM_SLOTS, d_h):
+            raise ValueError(f"h0 shape {tuple(h0_buf.shape)} != {(batch, SLSTM_SLOTS, d_h)}")
+        if h0_buf.dtype != wx.dtype:
+            h0_buf = h0_buf.to(dtype=wx.dtype)
+    validate_cuda_tensors(wx, r, h0_buf, name="picard_diag_windowed_triton")
+    if out is None:
+        out = wx.new_empty(batch, time, SLSTM_SLOTS, d_h)
+    else:
+        if out.shape != (batch, time, SLSTM_SLOTS, d_h):
+            raise ValueError(
+                f"out shape {tuple(out.shape)} != {(batch, time, SLSTM_SLOTS, d_h)}"
+            )
+        if out.dtype != wx.dtype:
+            raise ValueError(f"out dtype {out.dtype} != wx dtype {wx.dtype}")
+    tile = min(int(chunk_len), time)
+    h_prev = wx.new_empty(batch, tile, d_h)
+    h_curr = wx.new_empty(batch, tile, d_h)
+    n_dtiles = triton.cdiv(d_h, _PICARD_TILE_D)
+    _picard_diag_all_tiles_kernel[(batch, n_dtiles)](
+        wx,
+        r,
+        h0_buf,
+        h_prev,
+        h_curr,
+        out,
+        time,
+        d_h,
+        float(eps),
+        int(n_picard),
+        tile,
+        *wx.stride(),
+        r.stride(0),
+        *h0_buf.stride(),
+        *h_prev.stride(),
+        *h_curr.stride(),
+        *out.stride(),
+        SLOT_C=SLSTM_CELL,
+        SLOT_N=SLSTM_NORMALIZER,
+        SLOT_M=SLSTM_STABILIZER,
+        SLOT_H=SLSTM_HIDDEN,
+        BLOCK_D=_PICARD_TILE_D,
+    )
+    if not torch.compiler.is_compiling() and log.isEnabledFor(logging.DEBUG):
+        log.debug(
+            "picard_diag_windowed_triton",
+            extra={
+                "seq_len": time,
+                "batch": batch,
+                "d_h": d_h,
+                "n_picard": n_picard,
+                "chunk_len": tile,
+                "path": "all_tiles_one_launch",
+            },
+        )
+    return out
+
+
+def picard_diag_global_triton(
+    wx: Tensor,
+    r: Tensor,
+    *,
+    eps: float,
+    n_picard: int,
+    h0: Tensor | None = None,
+    out: Tensor | None = None,
+) -> Tensor:
+    """Global Picard for ``mix='diag'``: serial scans with Rh fused in-kernel.
+
+    Same semantics as repeated ``frozen_gate_scan(wx + R⊙h_prev)`` with fixed
+    ``h0``. Scratch is one ``(B, T, d_h)`` shifted-hidden strip (no ``(B,T,4 d_h)``
+    host ``work`` buffer). Uses the tuned serial mega-fuse kernel per pass.
+
+    When ``T ≤ _PICARD_TILE``, delegates to the one-launch windowed kernel
+    (tile ``=T``): same algebra, fewer launches on chunk windows.
+    """
+    wx = wx.contiguous()
+    batch, time, four_d = wx.shape
+    if four_d % 4 != 0:
+        raise ValueError(f"wx last dim {four_d} is not 4 * d_h")
+    if time <= _PICARD_TILE:
+        return picard_diag_windowed_triton(
+            wx,
+            r,
+            eps=eps,
+            n_picard=n_picard,
+            h0=h0,
+            chunk_len=time,
+            out=out,
+        )
+    d_h = four_d // 4
+    if n_picard < 0:
+        raise ValueError(f"n_picard must be >= 0, got {n_picard!r}")
+    r = r.contiguous()
+    if r.shape != (SLSTM_SLOTS, d_h):
+        raise ValueError(f"r shape {tuple(r.shape)} != {(SLSTM_SLOTS, d_h)}")
+    if h0 is None:
+        h0_buf = wx.new_zeros(batch, SLSTM_SLOTS, d_h)
+    else:
+        h0_buf = h0.contiguous()
+        if h0_buf.shape != (batch, SLSTM_SLOTS, d_h):
+            raise ValueError(f"h0 shape {tuple(h0_buf.shape)} != {(batch, SLSTM_SLOTS, d_h)}")
+        if h0_buf.dtype != wx.dtype:
+            h0_buf = h0_buf.to(dtype=wx.dtype)
+    validate_cuda_tensors(wx, r, h0_buf, name="picard_diag_global_triton")
+    if out is None:
+        out = wx.new_empty(batch, time, SLSTM_SLOTS, d_h)
+    else:
+        if out.shape != (batch, time, SLSTM_SLOTS, d_h):
+            raise ValueError(
+                f"out shape {tuple(out.shape)} != {(batch, time, SLSTM_SLOTS, d_h)}"
+            )
+        if out.dtype != wx.dtype:
+            raise ValueError(f"out dtype {out.dtype} != wx dtype {wx.dtype}")
+    frozen_gate_scan_triton(wx, eps=eps, h0=h0_buf, out=out)
+    if n_picard == 0:
+        return out
+    h_prev = wx.new_empty(batch, time, d_h)
+    for _ in range(n_picard):
+        h_prev[:, 0].copy_(h0_buf[:, SLSTM_HIDDEN])
+        h_prev[:, 1:].copy_(out[:, :-1, SLSTM_HIDDEN, :])
+        frozen_gate_scan_triton(
+            wx, eps=eps, h0=h0_buf, out=out, r=r, h_prev=h_prev
+        )
+    if not torch.compiler.is_compiling() and log.isEnabledFor(logging.DEBUG):
+        log.debug(
+            "picard_diag_global_triton",
+            extra={
+                "seq_len": time,
+                "batch": batch,
+                "d_h": d_h,
+                "n_picard": n_picard,
+                "path": "serial_fused_rh",
+            },
+        )
+    return out
+
+
+def frozen_gate_scan_triton_parallel(
+    pre: Tensor,
+    *,
+    eps: float,
+    h0: Tensor | None = None,
+) -> Tensor:
+    """Two-level max-plus + ``ax+b`` Picard (legacy; kept for A/B benches)."""
+    pre = pre.contiguous()
+    batch, time, four_d = pre.shape
+    if four_d % 4 != 0:
+        raise ValueError(f"pre last dim {four_d} is not 4 * d_h")
+    d_h = four_d // 4
+    if h0 is None:
+        h0 = pre.new_zeros(batch, SLSTM_SLOTS, d_h)
+    else:
+        h0 = h0.contiguous()
+        if h0.shape != (batch, SLSTM_SLOTS, d_h):
+            raise ValueError(f"h0 shape {tuple(h0.shape)} != {(batch, SLSTM_SLOTS, d_h)}")
+        if h0.dtype != pre.dtype:
+            h0 = h0.to(dtype=pre.dtype)
+    validate_cuda_tensors(pre, h0, name="frozen_gate_scan_triton_parallel")
     n_chunks = (time + _BLOCK_T - 1) // _BLOCK_T
     if n_chunks > _CHUNK_PAD:
         raise ValueError(
@@ -738,7 +1284,7 @@ def frozen_gate_scan_triton(
     )
     if not torch.compiler.is_compiling() and log.isEnabledFor(logging.DEBUG):
         log.debug(
-            "frozen_gate_scan_triton",
+            "frozen_gate_scan_triton_parallel",
             extra={"seq_len": time, "batch": batch, "d_h": d_h, "n_chunks": n_chunks},
         )
     return out

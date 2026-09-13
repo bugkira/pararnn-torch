@@ -31,7 +31,10 @@ from pararnn.kernels.newton_titans import _newton_titans_fused_impl
 from pararnn.kernels.scan_dense import _reverse_dense_triton_impl, _scan_dense_triton_impl
 from pararnn.kernels.scan_diag import _scan_diag_triton_impl
 from pararnn.kernels.scan_lstm_block import _scan_block2_triton_impl
-from pararnn.kernels.scan_slstm_block import _scan_block4_triton_impl
+from pararnn.kernels.scan_slstm_block import (
+    _reverse_scan_block4_triton_impl,
+    _scan_block4_triton_impl,
+)
 from pararnn.layout import SLSTM_SLOTS
 
 
@@ -143,6 +146,32 @@ def _(jac: Tensor, residual: Tensor) -> Tensor:
     return torch.empty_like(residual)
 
 
+@torch.library.custom_op("pararnn::reverse_scan_block4", mutates_args=())
+def reverse_scan_block4_triton(jac: Tensor, partial: Tensor) -> Tensor:
+    """CUDA 4×4 block reverse Newton scan (eq. 2.6, no host flip).
+
+    Parameters
+    ----------
+    jac : Tensor
+        Per-step Jacobians. Tensor of shape ``(B, T, 4, 4, d)`` with layout
+        ``[..., out, in, d]``.
+    partial : Tensor
+        Incoming reverse partial. Tensor of shape ``(B, T, 4, d)``.
+
+    Returns
+    -------
+    mu : Tensor
+        Reverse adjoint ``μ_t = J_{t+1}^T μ_{t+1} + g_t``.
+    """
+    return _reverse_scan_block4_triton_impl(jac, partial)
+
+
+@reverse_scan_block4_triton.register_fake
+def _(jac: Tensor, partial: Tensor) -> Tensor:
+    del jac
+    return torch.empty_like(partial)
+
+
 @torch.library.custom_op("pararnn::newton_gru_fused", mutates_args=())
 def newton_gru_fused(
     wx: Tensor,
@@ -231,22 +260,26 @@ def _(
 def newton_cfc_fused(
     wx: Tensor,
     u: Tensor,
+    dt: Tensor,
     h0: Tensor | None = None,
     cu_seqlens: Tensor | None = None,
     block_table: Tensor | None = None,
     *,
     max_iters: int,
     omega: float,
+    no_gate: bool = False,
 ) -> Tensor:
-    """Fused Alg. 1 for ParaCfC. ``wx`` is ``project_wx(x)`` ``(B, T, 4 d_h)``."""
+    """Fused Alg. 1 for ParaCfC. ``wx`` is ``(B,T,3 d_h)``; ``dt`` is ``(B,T)``."""
     return _newton_cfc_fused_impl(
         wx,
         u,
+        dt,
         max_iters=max_iters,
         omega=omega,
         h0=h0,
         cu_seqlens=cu_seqlens,
         block_table=block_table,
+        no_gate=no_gate,
     )
 
 
@@ -254,14 +287,16 @@ def newton_cfc_fused(
 def _(
     wx: Tensor,
     u: Tensor,
+    dt: Tensor,
     h0: Tensor | None = None,
     cu_seqlens: Tensor | None = None,
     block_table: Tensor | None = None,
     *,
     max_iters: int,
     omega: float,
+    no_gate: bool = False,
 ) -> Tensor:
-    del h0, cu_seqlens, block_table, max_iters, omega
+    del dt, h0, cu_seqlens, block_table, max_iters, omega, no_gate
     batch, time, _ = wx.shape
     return wx.new_empty(batch, time, int(u.numel()))
 
@@ -500,7 +535,7 @@ def newton_slstm_fused(
     window_len: int = 0,
 ) -> Tensor:
     """Fused Alg. 1 for diag ParaSLSTM. ``window_len=0`` means library default."""
-    return _newton_slstm_fused_impl(
+    out = _newton_slstm_fused_impl(
         wx,
         r,
         max_iters=max_iters,
@@ -514,6 +549,10 @@ def newton_slstm_fused(
         window_len=None if window_len == 0 else window_len,
         block_table=block_table,
     )
+    # custom_op forbids returning a tensor that aliases an input.
+    if states is not None and out.data_ptr() == states.data_ptr():
+        return out.clone()
+    return out
 
 
 @newton_slstm_fused.register_fake

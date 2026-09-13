@@ -39,6 +39,12 @@ module / input dtype).
 | float32 model inside `autocast(bf16)` | Newton stays float32 (test_autocast) |
 | `GradScaler` around the step | Fine; scaler sees the loss you pass it |
 
+ParaSLSTM diag: Picard Triton follows the same dtype gate as fused Newton
+(bf16 on Ampere+). Judge agreement by `|h−seq|` / loss; absolute
+`residual_fail` on bf16 is often dominated by quantised normaliser `n`
+(~1) while hidden error stays ~1e-2 — prefer `residual_fail=None` for
+bf16 benches. Keep default `fp32_newton_work` (DRAM fp32 guess during K).
+
 Half-precision training recipe: explicit `.to(dtype)` on cell/`ParaRNN` and
 `x`, then optional GradScaler. Autocast alone leaves Newton in fp32.
 

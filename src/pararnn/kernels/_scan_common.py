@@ -45,6 +45,7 @@ def incl_block_aggregates(
     chunk_pad: int,
     block_d: int,
     logger: logging.Logger | None = None,
+    out: Tensor | None = None,
 ) -> Tensor:
     """Inclusive scan of tile reductions along dim=1.
 
@@ -52,6 +53,8 @@ def incl_block_aggregates(
     ``(B, n_chunks, n_state, d)``. When ``n_chunks`` fits the SRAM pad, the
     Triton leaf kernel runs. Past that pad, eager Blelloch scans the same
     monoid (tile-count times log of tile-count work; no sequence cap).
+
+    ``out`` (optional) receives the inclusive ``r`` prefix in place.
     """
     if agg_r.dim() != 4 or agg_r.shape[2] != n_state:
         raise ValueError(f"agg_r must be (batch, n_chunks, {n_state}, d)")
@@ -59,8 +62,11 @@ def incl_block_aggregates(
     n_jac = n_state * n_state
     if agg_j.shape != (batch, n_chunks, n_jac, d_h):
         raise ValueError(f"agg_j shape {tuple(agg_j.shape)} != {(batch, n_chunks, n_jac, d_h)}")
+    want = (batch, n_chunks, n_state, d_h)
+    if out is not None and out.shape != want:
+        raise ValueError(f"out shape {tuple(out.shape)} != {want}")
     if n_chunks <= chunk_pad:
-        incl_r = agg_r.new_empty(batch, n_chunks, n_state, d_h)
+        incl_r = out if out is not None else agg_r.new_empty(batch, n_chunks, n_state, d_h)
         n_dtiles_chunk = (d_h + block_d - 1) // block_d
         chunk_incl_kernel[(batch, n_dtiles_chunk)](
             agg_j,
@@ -89,12 +95,17 @@ def incl_block_aggregates(
     if n_state == 2:
         from pararnn.solvers.scan import scan_block2
 
-        return scan_block2(jac, agg_r, backend="eager")
-    if n_state == 4:
+        result = scan_block2(jac, agg_r, backend="eager")
+    elif n_state == 4:
         from pararnn.solvers.scan import scan_block4
 
-        return scan_block4(jac, agg_r, backend="eager")
-    raise ValueError(f"n_state must be 2 or 4, got {n_state}")
+        result = scan_block4(jac, agg_r, backend="eager")
+    else:
+        raise ValueError(f"n_state must be 2 or 4, got {n_state}")
+    if out is not None:
+        out.copy_(result)
+        return out
+    return result
 
 
 def run_block_scan_triton(

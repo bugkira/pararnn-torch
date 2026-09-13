@@ -2,7 +2,7 @@
 # Work is still O(T) on a finite GPU; span O(log T) does not imply a
 # wall-clock plateau. P=3 at T=4096 diverges on some draws if K=3 is
 # forced (residual_atol null). This YAML uses library residual_atol
-# (1e-5) and auto P=5 for T>2048. Measure, do not assume overtake.
+# residual_atol (1e-5) and auto envelope P(T) for long T. Measure, do not assume overtake.
 #
 # Fused T cap 16384: CHUNK_PAD=512 × BLOCK_T=32 (40 KiB chunk SRAM).
 # Protocol: 10 warmup / 50 runs. GPU: 2080 Ti by name.

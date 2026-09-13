@@ -1,6 +1,6 @@
 [project]
 name = "pararnn-torch"
-version = "0.17.5"
+version = "0.18.0"
 description = "Train nonlinear RNNs in parallel (Newton+scan); decode one step at a time."
 readme = "README.md"
 license = { file = "LICENSE" }

@@ -7,7 +7,7 @@
 # GPU: 2080 Ti by name. MLflow newton-slstm-bench.
 
 newton_iters: 3
-# library auto P from T (1 if T≤64, 3 if T≤2048, else 5).
+# library auto P = slstm_auto_picard(T) envelope (ceil(0.75 log2 T - 2)).
 batch: 8
 d_in: 256
 d_h: 256

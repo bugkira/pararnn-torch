@@ -37,7 +37,7 @@ class ParaSLSTMConfig:
         Training / prefill ``K`` (App. A default 3). Decode uses ``decode_step``.
     scan_backend : str
     picard_iters : int or None
-        ``None`` → ``slstm_auto_picard(T)``; ``0`` → zero-hidden only.
+        ``None`` → ``slstm_auto_picard(T)`` envelope; ``0`` → zero-hidden only.
     intermediate_size : int or None
     state_size, conv_kernel, time_step_rank : int
         vLLM cache-layout placeholders.

@@ -2,7 +2,239 @@
 
 All notable changes to this project are documented here. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions use [SemVer](https://semver.org/). This is 0.x: a **minor** may include a break; **1.0.0** waits until the public API is a contract.
 
-## [Unreleased]
+## [0.18.0] - 2026-09-13
+
+ParaSLSTM long-T / Picard / eq. 2.6 remat and pack squeezes.
+
+### Added
+- `ParaSLSTM(mix='diag')` fused fail rail: Triton `slstm_residual_amax`
+  (+ `residual_max_out` on the fused impl) so default `residual_fail` /
+  `NewtonStats` evaluate `max |F(H*)|` without a host 4-slot `cell.step`.
+- `ParaSLSTM(mix='diag')` eq. 2.6: Triton `slstm_block4_jacobian`
+  rematerializes channelwise `J` as `(B,T,4,4,d_h)` on CUDA
+  `scan_backend in {triton,fused}`; packed VJP accepts shared `wx=`
+  (one fewer `W_x` GEMM in bwd). Head mix keeps `reverse_factor_scan_slstm_head`.
+- `reverse_scan_block4` on CUDA `backend='triton'`: in-kernel reverse walk
+  (`pararnn::reverse_scan_block4`) — eq. 2.6 drops host `aten::flip` +
+  forward scan. Ragged `cu_seqlens` keeps the eager flip path. On 3060
+  B=8 d_h=256 T=2048, eq. 2.6 reverse ~10.4→~1.6 ms; fwd+bwd fail=None
+  ~47→~38 ms (post-squeeze baseline).
+
+### Changed
+- Diag sLSTM eq. 2.6 pack **zero-copy**: ``slstm_eq26_states_fused`` reads
+  ``H*`` + ``h0`` by strides and adds μ-carry in-kernel (drops
+  ``prepend_state`` / ``partial.clone`` / forced ``.contiguous()`` on the
+  pack). 3060 B=2 T=131k d_h=256 remat: ``aten::copy_`` CPU total
+  ~801→**~70 ms**; ``_NewtonFixedPointBackward`` CPU ~1.0→**~0.30 s**;
+  fwd+bwd wall ~2.4→**~1.9 s** (eq26 still 8 launches).
+- Diag sLSTM ``chunk_len`` long-T squeeze: lean Picard in
+  ``_slstm_window_walk`` (``h``-only intermediate passes; full ``(c,n,m,h)``
+  on the last pass), ``WALK_BLOCK_D=4`` on ``C=128`` (``8`` on short
+  windows — ``D=4@C=32`` fails Triton), ``num_warps=4`` / ``num_stages=2``,
+  and **pack-128** fused walks (``_SLSTM_CHUNK_PACK_TILES``) so ``chunk_len=C``
+  streams ``W_x`` at ``pack·C``. Remat eq. 2.6 uses the same pack size for
+  Newton **and** one eq26 launch per pack (continuous reverse ≡ per-window
+  μ-carry; was 1024 window launches). 3060 d_h=256 P=3 K=3 C=128: leaf
+  ~1.62→**~1.2 ms**; fwd T=1M B=1 ~7.87→**~3.5 s** (64 walks); fwd T=131k
+  B=2 ~1195→**~650–680 ms** / ~1.5 GiB; fwd+bwd recompute (pre zero-copy)
+  ~4163→**~2.4 s** / ~3.3 GiB (eq26 1024→**8** launches; profiler CPU
+  ~5.1→~3.4 s). Pack>128 raises peak toward FTL without a matching
+  wall-clock win; ``tl.range`` Picard was ~3× slower (step-serial latency).
+- Diag sLSTM eq. 2.6 on ``T ∈ {32,64,128}``: **one** Triton launch remats
+  block4 ``J``, runs the reverse scan, and packs the cell VJP (no
+  ``(B,T,4,4,d)`` Jacobian HBM). Packed VJP tiles also use ``BLOCK_T=T`` on
+  those lengths. 3060 B=2 d_h=256: window eq26 remat+rev+vjp ~1.12→**0.50 ms**
+  (~2.25×); `_eq26_vjp` ~1.04 ms (GEMMs dominate the rest).
+- Long-T window recipe (oom cookbook): on ≤12 GiB prefer ``chunk_len=128``
+  (stream ``W_x``; fwd peak ~1.5 GiB @131k B=2 d_h=256; pack-128 walks).
+  ``fused_time_loop`` is the one-tile Picard+K walk when HBM holds full
+  ``W_x``+``S*`` (~2.26 GiB).
+- Diag sLSTM window / leaf: **Picard+K in one** `_slstm_window_walk` launch
+  (Newton-solved left carry per tile). Drops host serial frozen-gate + K
+  cell launches on ``T∈{32,64,128}`` and on ``fused_time_loop``. Short-T
+  global Picard (``T≤128``) also uses the one-launch windowed kernel.
+  3060 B=2 d_h=256: leaf Picard+K ~1.49 ms; chunk C=128 @131k ~1187 ms;
+  FTL C=128 @131k ~1073 ms (was ~1542 / ~2.8 ms Picard+Newton split).
+- Fused diag sLSTM: when ``T ∈ {32,64,128}`` (chunk window lengths), Alg. 1
+  uses a single leaf ``BLOCK_T=T`` — no in-window `_chunk_incl`. On 3060
+  B=2 d_h=256: one-window Newton ~1.93→1.66 ms; chunked T=131k C=128
+  ~1845→1542 ms.
+- Picard / frozen-gate Triton: bf16 on Ampere+ (`is_fused_dtype_supported`),
+  same fp32 `load_acc` algebra as fused Newton. Numerics (3060): Picard
+  `|Δh|` vs fp32 cast ~7e-4; Newton `|h−seq|` bf16 ~2e-3…6e-3 (K=3).
+  Keep `fp32_newton_work`. Absolute `residual_fail` on bf16 is dominated by
+  slot `n` — prefer `residual_fail=None` for bf16 benches.
+- `fused_time_loop` eq. 2.6 backward: same window as forward
+  (`_eq26_vjp_chunked`); peak block4 `J` is `O(C)` (was full-T / OOM at
+  T=131k on 12 GiB). `recompute=True` + window remats `H*` per tile.
+  Chunked diag-sLSTM fail rail uses Triton `slstm_residual_amax` (no host
+  full-T `cell.step`). 2080 Ti B=2 d_h=256 T=131k fwd+bwd: global OOM;
+  `chunk_len=128` / `fused_time_loop` C=128 ~3.5 GiB.
+- Newton / Picard buffer discipline (diag fused): one `S*` trajectory —
+  Picard writes `out=`; eager Newton mutates in place (no second full-T
+  clone). `_newton_chunked` streams `W_x` per window into a preallocated
+  `S*` (no `cat` of clones); residual is `max` over window amaxes.
+  Fwd-only @131k: chunked ~1.27 GiB; FTL ~2.27 GiB (`wx`+`S*` for one
+  launch).
+- `slstm_auto_picard(T)`: replace the coarse `{1,3,5}` ladder with the
+  measured SPMD envelope `P(T)=max(1, ceil(0.75 log2 T - 2))` (phase grid
+  through `T=131072`, `d_h=256`, K=3). Windowed solve (`chunk_len` /
+  `fused_time_loop`) keeps static `P=3`. `picard_adapt` climbs to the
+  envelope, then `+1` up to envelope + 2.
+- Windowed Picard (`slstm_picard_init(..., chunk_len=C)`): **one** Triton
+  launch over all tiles × `1+P` passes with diag `R⊙h` fused; `O(C)` h
+  ping-pong (no mid-pass copy); full state written once per tile.
+  `fused_time_loop` uses the same window for Picard (closes
+  global-Picard-then-windowed-Newton). On 2080 Ti B=2 d_h=256 T=131k
+  windowed P=3 C=128: ~212 ms, peak ~2.00 GiB. Also:
+  `frozen_gate_scan_triton(..., out=)` keeps the caller's storage
+  (no orphaning `states[:, t0:t1]` views).
+- CUDA `mix='diag'` global Picard: serial mega-fuse per pass with in-kernel
+  `R⊙h` (no host `(B,T,4 d_h)` `work` buffer). On 2080 Ti B=2 d_h=256
+  T=131k P=11: ~872→794 ms, peak ~3.25→2.25 GiB.
+- ParaSLSTM `mix='head'` packed VJP: SRAM loop-`T` Triton (`_slstm_head_vjp_sram_kernel`)
+  accumulates `∇R += h⊗∂z` in regs per `(B, head)` then host `.sum(0)` —
+  drops host `einsum` / fp32 materialize of `h`/`∂z` and the `(B·H, T)` launch
+  grid (GRU head SRAM pattern; zero `tl.atomic*`).
+- ParaSLSTM Picard warm-start: `slstm_picard_init` runs under `torch.no_grad`
+  (eq. 2.6 already differentiates only `S*`) and reuses one `states` /
+  `work` / `h_prev` buffer across outer passes — peak HBM is `O(1)`
+  trajectories instead of a fresh `(B,T,4,d_h)` (+ `pre`) per Picard step.
+  `frozen_gate_scan_*` accept optional `out=`.
+- ParaSLSTM mega-fuse (Picard A + Newton B): default frozen-gate Picard is
+  one Triton serial walk (`_frozen_gate_serial_kernel`; legacy two-level as
+  `frozen_gate_scan_triton_parallel`). Fused Newton multi-chunk path matches
+  CfC: chunk aggregates only + `APPLY_CARRY` recompute-apply (no full-T
+  `j_loc`/`r_loc`; HBM scales with `T/BLOCK_T`). `T≤BLOCK_T` still uses
+  `APPLY_OMEGA` (cell+scan+ω). Lab:
+  `pararnn-lab` `labs/slstm/docs/ParaSLSTM/reviews/2026-09-12-mega-fuse-plan.md`.
+- ParaSLSTM tile scan ablations (`scan_tile=seq` / Thomas): row extract uses
+  `tl.gather` instead of `tl.sum(tl.where(sel, …))` reduction trees per
+  timestep (same algebra; default `assoc` path unchanged).
+- `fused_time_loop` window walk (`_slstm_window_walk_kernel`): K Newton
+  steps keep `(c,n,m,h)` in registers; one HBM store per tile after the
+  K-loop; solved last row stays in regs as the next tile's left carry.
+- ParaSLSTM `_chunk_incl_kernel`: `_CHUNK_D=16` / `_CHUNK_PAD=128` (was
+  `1` / `512`) — coalesced `d` warps; ~160 KiB leaf sized for server SM
+  shared (Triton leaf through `T≤4096`, then eager Blelloch).
+- ParaSLSTM native tile scan leaf pairs: even/odd packing stays on
+  double-`tl.trans`+`gather` expand (exclusive shift on axis 0). A reshape /
+  mid-axis-gather + `broadcast_to` interleave was tried and **reverted**:
+  leaf-only microbench on 2080 Ti (`BLOCK_T=32`) was ~1.11–1.18× slower;
+  at `BLOCK_T=64` the reshape interleave needed 81 KiB shared (limit 64 KiB).
+  Lab: `diag_leaf_pair_reshape.py`.
+- ParaSLSTM native tile scan: two-phase leaf pairs — sparse×sparse
+  `_compose_block4_sparse_leaves` (~48 mul vs 80) then dense
+  `associative_scan` on `T/2`; expand with sparse-right compose. Log
+  coords keep dense assoc (different zero pattern).
+- ParaSLSTM cell local scan / residual amax: one tile load of `S(t)`,
+  register shift for interior `S(t-1)`; `h0` only on `pid_c==0`, else one
+  boundary row at `t0-1`. App. A init skips `h0` on later chunks.
+- ParaSLSTM `mix='head'` packed VJP: SRAM loop-`T` per `(B, head)` accumulates
+  `∇R` in regs + writes `∇wx`; host `.sum(0)` over batch (supersedes the
+  short-lived `(B·H, T)` + host-`einsum` path).
+- ParaSLSTM diag eq. 2.6 / fail-rail squeeze (3060 B=8 d_h=256 K=3,
+  Picard auto): at T=2048, default fail apply ~34.8→~29.1 ms; eq. 2.6
+  total ~31.4→~17.3 ms; fwd+bwd fail=None ~60.7→~47.0 ms. Picard init
+  remains ~40% of fail=None apply (defaults unchanged). Lab note:
+  `pararnn-lab` `labs/slstm/docs/ParaSLSTM/reviews/2026-09-12-slstm-squeeze.md`.
+- Experimental `NewtonConfig(fused_early_exit=True)`: GPU ``max|r_loc|``
+  after each fused cell+J kernel (before scan/ω); one D2H per checked
+  iter for the Python break. Drops the extra host ``cell.step`` residual
+  path. Fixed K remains the train default.
+
+## [0.19.0] - 2026-09-13
+
+ParaCfC timescale init, no_gate update, fused VJP / residual amax.
+
+### Added
+- `ParaCfC` **timescale init** (default `timescale_init='auto'`): log-uniform
+  \(W_b.bias\) over step horizons \(\tau\in[\tau_{\min},\tau_{\max}]\) via
+  \(b=-\log(\tau-1)\) (LRU / Liquid-S4 spectrum). Helpers
+  `tau_to_time_bias`, `log_uniform_time_bias`, `infer_tau_range_from_dt`.
+  `configure_timescales(dt|x)` sets \(\tau\) from \(\Delta t\) metadata
+  (Nyquist \(\tau_{\min}=2\), trajectory \(\tau_{\max}\)).
+  `timescale_init='scalar'` keeps legacy constant `time_bias_init=-3`.
+- `ParaCfC(update='no_gate')`: liquid decay \(a(\Delta t)\odot h\) with the
+  candidate **unscaled** by \((1-a)\) (Hasani CfC-noGate analogue). Default
+  `update='convex'` unchanged. Fused Newton / packed VJP cover both update
+  modes when `gate_mix='input'`.
+
+### Changed
+- ParaSLSTM eager micro-alloc / fail-rail sync (#7): `_maximum_subgrad_left`
+  is mask arithmetic in `left.dtype` (skips float32 `where` promote +
+  downcast on fp16/bf16); `_jac_channelwise` fills a single `(…,4,4,d_h)`
+  buffer; `slstm_residual_amax` / `cfc_residual_amax` return 0-d CUDA
+  tensors and `_fill_stats` takes `.item()` only at the residual_fail /
+  `NewtonStats` boundary.
+- `ParaCfC._recurrence`: compute `soft_prime=σ(z)` only for
+  `gate_mix='diag_h'` (needed in `∂a/∂h`); default `input` skips the
+  unused sigmoid on every eager `step` / residual re-eval.
+- Fused `newton_apply` residual gate (`residual_fail` / `NewtonStats`)
+  reuses the already-computed input affine in `_fill_stats` instead of a
+  second `W_x`/`W_xb` GEMM (~−1 ms on ParaCfC B=8 d_h=256 T=2048, 3060).
+  ParaCfC `gate_mix='input'` and diag ParaSLSTM then evaluate final
+  `max |F(H*)|` in thin Triton epilogues (`cfc_residual_amax` /
+  `slstm_residual_amax`) so the fail rail skips the host `cell.step`.
+  The amax launch runs only when stats or `residual_fail` need a number.
+  Hot benches that do not need the fail rail still set
+  `residual_fail=None` (or `compile_safe_config`) to skip the check.
+- ParaCfC eq. 2.6 backward: Triton `cfc_diag_jacobian` rematerializes
+  diagonal `J` (skips eager `step_with_jacobian`); packed VJP folds the
+  raw-`Δt` `clamp_min` mask into `_cfc_vjp_kernel` and writes `∇dt` directly
+  when `d_h ≤ 32`. Eq. 2.6 passes the same `project_wx` into packed VJP
+  (one fewer `W_xb` GEMM in bwd). On 3060 B=8 d_h=256 T=2048 K=2, fwd+bwd
+  ~9.2→~6.6 ms; J rematerialize ~1.4→~0.21 ms.
+- Default `ParaCfC` \(W_b.bias\) is a **per-channel log-uniform spectrum**
+  (`timescale_init='auto'`, \(\tau\in[1,1000]\)) instead of the constant
+  \(-3\). Pin `timescale_init='scalar'` for the previous init.
+- `ParaCfC.project_wx` pack is **`(f_pre, c_x, b) = 3 d_h`**; per-step
+  \(\Delta t\) is no longer expanded across \(d_h\) into `wx`. Fused
+  `pararnn::newton_cfc_fused` and packed VJP take a separate `(B, T)` `dt`
+  (Triton loads once per time row and broadcasts). Cuts ~25% of `wx`/`g_wx`
+  HBM traffic on the fused path.
+- `ParaCfC` input affines are a **single** `W_xb: feat → 3 d_h` GEMM
+  (was `W_x` + `W_b` + `cat`). Compat views `cell.W_x` / `cell.W_b` slice
+  `W_xb`; `load_state_dict` migrates legacy `W_x`/`W_b` keys.
+- Fused ParaCfC Newton (`gate_mix='input'`): precompute gate
+  ``a=σ(-(softplus(f)·Δt+b))`` once in the App. A init kernel; Newton
+  iters load ``a`` and only evaluate ``tanh(c+u⊙h)`` (+ diag J).
+
+## [0.20.0] - 2026-09-13
+
+ParaNLRU and Titans fused Newton squeezes.
+
+### Changed
+- Fused App. A init (CfC / NLRU / Titans / GRU) uses a step-only
+  `_pred` helper so discarded Jacobian FMAs (`n_p`, \(j\)) are not
+  emitted on the guess kernel; Newton iters still call `_pred_j`.
+- Fused Newton chunk carry: `scan_chunk_aggregates` /
+  `incl_block_aggregates` take optional `out=` so call sites drop the
+  per-iter `incl_r.copy_(…)` D2D (CfC/GRU/NLRU/Titans/LSTM/sLSTM).
+- Triton softplus (CfC Newton/VJP, Titans): ``log1p(exp)`` via CUDA
+  libdevice with threshold 20 — matches ``F.softplus``; avoids fp32
+  ``log(1+exp)`` crushing large-negative tails to 0.
+- Fused ParaNLRU Newton: same pattern — write ``a=σ(a_x)`` once in init;
+  K-loop loads ``a`` + ``c_x`` and evaluates only ``tanh``.
+- Fused ParaTitans Newton: write ``α=σ(α_pre)`` and ``θ=softplus(θ_pre)``
+  once in init; K-loop reloads them + ``(k,v,n_pre)`` and still evaluates
+  grad/tanh from ``h``.
+- Fused diag Newton (CfC / NLRU / Titans): drop full-T ``j_loc``/``r_loc``
+  HBM buffers. Keep chunk aggregates (``T/BLOCK_T`` smaller); apply
+  recomputes the local scan. ``T≤BLOCK_T`` fuses cell+scan+ω in one
+  launch. Early-exit (experimental) reduces per-tile ``max|F|``.
+
+## [0.21.0] - 2026-09-13
+
+ParaLSTM fused leaf expand (BLOCK_T/CHUNK_PAD) and related hygiene.
+
+### Changed
+- ParaLSTM fused leaf expand: ``BLOCK_T`` 64→**128**, ``CHUNK_PAD`` 64→**256**
+  (Triton chunk-incl through **T≤32768**; was eager ``scan_block2`` on
+  aggregates past T=4096). Shared ``wx`` into ``_lstm_vjp``. 3060 B=2
+  d_h=256 K=3: fwd T=8192 ~34→**~6.2 ms** (~5.5×); T=16384 ~40→**~13 ms**;
+  T=32768 ~45→**~25 ms**. fwd↔eager maxabs ~2e-7.
+
 
 ## [0.17.5] - 2026-09-09
 

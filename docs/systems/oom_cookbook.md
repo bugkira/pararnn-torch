@@ -9,8 +9,18 @@ Silent wrong answers (Newton ↔ sequential): [`numerics_contract.md`](../core/n
 ## Cheat sheet
 
 1. **Train GRU / sLSTM (diag) toward ~100k tokens?**  
-   `NewtonConfig(recompute=True)` rematerializes \(H^*\) in backward; the
-   Autograd Function drops the full trajectory from `save_for_backward`.
+   Windowed Newton + windowed eq. 2.6; peak Jacobian is \(O(C)\). Add
+   `recompute=True` so Level-2 remats \(H^*\) **per window**.
+
+   - **≤12 GiB (this lab’s 3060):** prefer
+     `NewtonConfig(scan_backend="fused", chunk_len=128, recompute=True)`.
+     Streams `W_x` in pack-128 windows; fused Picard+K walk per pack
+     (`ceil(T/(128·C))` launches). Fwd-only peak ~1.5 GiB at \(T{=}131\mathrm{k}\),
+     \(B{=}2\), \(d_h{=}256\); fwd+bwd remat ~3.3 GiB.
+   - **Headroom for a full `W_x` + `S*`:** 
+     `fused_time_loop=True, fused_window_len=128` — **one** Triton walk over
+     tiles (Picard+K, Newton-solved carry). Same residual class as
+     `chunk_len=C`; fewer host launches; fwd peak ~2.3 GiB on the same shape.
 
 2. **Hopfield?**  
    Keep `d_h ≤ 32`. The dense Jacobian + `scan_dense` path is
@@ -23,11 +33,18 @@ Silent wrong answers (Newton ↔ sequential): [`numerics_contract.md`](../core/n
    near \(T \gtrsim 64\mathrm{k}\) on 12 GiB. README long-T benches use slim.
 
 ```python
-from pararnn import NewtonConfig, ParaGRU, ParaRNN
+from pararnn import NewtonConfig, ParaSLSTM, ParaRNN
 
-# Ultra-long train: Level-2 rematerialize H* in backward (eq. 2.6 unchanged).
-cfg = NewtonConfig(max_iters=3, recompute=True)
-model = ParaRNN(ParaGRU(64, 64), config=cfg)
+# Long-T train on ~12 GiB: streamed windows + windowed IFT + Level-2 remat.
+cfg = NewtonConfig(
+    max_iters=3,
+    scan_backend="fused",
+    chunk_len=128,
+    recompute=True,
+)
+# Faster one-walk when HBM holds full W_x + S* (~2.3 GiB fwd @131k B=2 d_h=256):
+# cfg = NewtonConfig(..., fused_time_loop=True, fused_window_len=128, recompute=True)
+model = ParaRNN(ParaSLSTM(256, 256, mix="diag"), config=cfg)
 ```
 
 ## Three VRAM hungers (pick the right lever)
@@ -48,13 +65,13 @@ OOM / near-OOM?
 ├─ ParaHopfield ─────────────────── d_h ≤ 32 (warn if larger)
 ├─ ParaRWKV7, T ≳ 32k–64k on 12 GiB ─ n_heads=1, d_head=16 (slim)
 ├─ diag GRU / LSTM / sLSTM train, T ≳ 64k–128k
-│     └─ NewtonConfig(recompute=True)
+│     └─ windowed eq. 2.6 (J is O(C)) + recompute=True
+│           ├─ ≤12 GiB: chunk_len=128 (stream W_x; leaner peak)
+│           └─ HBM headroom: fused_time_loop C=128 (one tile walk)
 │           optional: outer torch.utils.checkpoint on blocks
-│           optional: chunk_len / fused_time_loop (windowed solve;
-│                     check agreement — see numerics_contract)
 └─ head-mix GRU / sLSTM ──────────── factorized path is already leaner
                                       than dense J; still store H* unless
-                                      recompute=True
+                                      recompute=True (+ window when long-T)
 ```
 
 Inference / `.eval()` / `decode_step` (\(T=1\)) rarely need `recompute`.
@@ -69,6 +86,7 @@ Measured on this repo’s cards. Use as triage envelopes.
 | Hopfield `d_h=32`, `T=2048` | ~617 MiB peak (dense \(J\)) |
 | RWKV-7 slim `1×16` @ `T=131072` | fits long-T campaign on RTX 3060 (README) |
 | RWKV-7 fat `4×16` @ `T≳64k` | OOM risk on 12 GiB |
+| Diag-sLSTM fwd \(B{=}2\) \(d_h{=}256\) \(T{=}131\mathrm{k}\) | `chunk_len=128` ~1.3 GiB; `fused_time_loop` C=128 ~2.3 GiB (full `W_x`+`S*`) |
 | Diag-sLSTM / GRU long-T | K* often flat; VRAM of \(H^*\) still grows with \(T\) |
 
 More scan/T limits: [`backward_scan.md`](../core/backward_scan.md).
@@ -99,7 +117,8 @@ the issue.
 | Knob | Role |
 |---|---|
 | `NewtonConfig(recompute=True)` | Level-2: drop \(H^*\) from the Autograd Function; rematerialize in backward |
-| `chunk_len` / `fused_time_loop` | Windowed Newton along \(T\) (different residual path — verify agreement) |
+| `chunk_len` | Streamed windows: lean peak (`W_x` live tile only) |
+| `fused_time_loop` | One Triton walk over tiles; needs full `W_x`+`S*` resident |
 | `torch.utils.checkpoint` | Outer rematerialization across stacked blocks |
 | `max_iters=None` | Measured \(K^*(T)\) — Newton iteration budget; VRAM still scales with geometry |
 

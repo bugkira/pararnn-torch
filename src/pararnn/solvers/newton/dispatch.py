@@ -49,10 +49,12 @@ def _can_fuse(cell: nn.Module, x: Tensor) -> bool:
             return False
         return cell.mix in ("diag", "head")
     if isinstance(cell, ParaCfC):
-        # Fused Alg. 1 implements gate_mix='input' only (no v⊙h in the rate).
+        # Fused Alg. 1: gate_mix='input' + update in {convex, no_gate}.
         if getattr(cell, "gate_mix", "input") != "input":
             return False
-        return getattr(cell, "W_x", None) is not None
+        if getattr(cell, "update", "convex") not in ("convex", "no_gate"):
+            return False
+        return getattr(cell, "W_xb", None) is not None
     if isinstance(cell, (ParaNLRU, ParaTitans)):
         return getattr(cell, "W_x", None) is not None
     if not isinstance(cell, ParaLSTM):

@@ -35,11 +35,18 @@ from pararnn.solvers.newton import config, dispatch, picard
 from pararnn.solvers.newton.config import (
     _RESIDUAL_WARN,
     FUSED_WINDOW_DEFAULT,
+    FUSED_WINDOW_LENS,
     NewtonConfig,
     NewtonDivergenceError,
     NewtonStats,
     _validate_config,
 )
+
+# Diag fused ``chunk_len``: pack this many C-windows into one FTL walk so
+# launch count is ``ceil(T/(pack·C))`` while ``W_x`` still streams at pack
+# size. 128 beats 64/256+ on 3060 (T=131k / leaf); larger packs raise peak
+# toward FTL without a matching wall-clock win.
+_SLSTM_CHUNK_PACK_TILES = 128
 from pararnn.solvers.newton.config import (
     compile_safe_config as compile_safe_config,
 )
@@ -62,9 +69,9 @@ from pararnn.solvers.vjp import cell_vjp, uses_packed_vjp
 LIBRARY_NEWTON_ITERS = config.LIBRARY_NEWTON_ITERS
 _DEFAULT_RESIDUAL_ATOL = config._DEFAULT_RESIDUAL_ATOL
 _DEFAULT_RESIDUAL_FAIL = config._DEFAULT_RESIDUAL_FAIL
-_PICARD_RUNGS = picard._PICARD_RUNGS
 slstm_auto_picard = picard.slstm_auto_picard
 slstm_picard_next = picard.slstm_picard_next
+_PICARD_ADAPT_HEADROOM = picard._PICARD_ADAPT_HEADROOM
 _resolve_picard = picard._resolve_picard
 _picard_retry_needed = picard._picard_retry_needed
 _can_triton_scan = dispatch._can_triton_scan
@@ -127,13 +134,15 @@ class _NewtonFixedPoint(torch.autograd.Function):
         ctx.scan_backend = "triton" if config.scan_backend == "fused" else config.scan_backend
         ctx.jacobian = config.jacobian
         ctx.jac_structure = config.jac_structure
-        ctx.chunk_len = config.chunk_len
+        # Window for eq. 2.6: ``chunk_len`` or ``fused_time_loop`` tile (same C).
+        ctx.ift_window_len = _ift_window_len(config)
         ctx.has_cu_seqlens = cu_seqlens is not None
         saved_cs = (
             cu_seqlens if isinstance(cu_seqlens, Tensor) else x_in.new_zeros(0, dtype=torch.long)
         )
         if ctx.recompute:
-            # Level 2: do not retain H* on the Function; rematerialize in backward.
+            # Level 2: drop H* from the Function. With a window, rematerialize
+            # per tile inside ``_eq26_vjp_chunked`` (peak O(C), not O(T)).
             ctx.save_for_backward(x_in, h0_in, saved_cs)
         else:
             ctx.save_for_backward(states, x_in, h0_in, saved_cs)
@@ -141,35 +150,41 @@ class _NewtonFixedPoint(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_states: Tensor):
+        ift_win = getattr(ctx, "ift_window_len", None)
         if ctx.recompute:
             x_in, h0_in, saved_cs = ctx.saved_tensors
             h0_fwd = h0_in if ctx.has_h0 else None
             cs_bwd = saved_cs if ctx.has_cu_seqlens else None
-            with torch.no_grad():
-                states = _newton_forward(
-                    ctx.cell,
-                    x_in,
-                    ctx.fwd_config,
-                    h0=h0_fwd,
-                    stats=None,
-                    cu_seqlens=cs_bwd,
-                )
+            if ift_win is None:
+                with torch.no_grad():
+                    states = _newton_forward(
+                        ctx.cell,
+                        x_in,
+                        ctx.fwd_config,
+                        h0=h0_fwd,
+                        stats=None,
+                        cu_seqlens=cs_bwd,
+                    )
+            else:
+                # Windowed Level-2: no full-T H* remat up front.
+                states = None
         else:
             states, x_in, h0_in, saved_cs = ctx.saved_tensors
             h0_fwd = h0_in if ctx.has_h0 else None
             cs_bwd = saved_cs if ctx.has_cu_seqlens else None
         with _newton_precision_region(x_in.device):
-            if ctx.chunk_len is not None:
+            if ift_win is not None:
                 grad_x, param_grads, grad_h0 = _eq26_vjp_chunked(
                     ctx.cell,
                     states,
                     x_in,
                     grad_states,
-                    chunk_len=int(ctx.chunk_len),
+                    chunk_len=int(ift_win),
                     backend=ctx.scan_backend,
                     jacobian=ctx.jacobian,
                     jac_structure=ctx.jac_structure,
                     h0=h0_fwd,
+                    remat_config=ctx.fwd_config if states is None else None,
                 )
             else:
                 grad_x, param_grads, grad_h0 = _eq26_vjp(
@@ -406,9 +421,19 @@ def _newton_solve(
     if config.scan_backend == "fused":
         use_early = bool(config.fused_early_exit) and not compiling
         if use_early:
-            states, iters_done, history, last_res = _newton_fused_early_exit(
+            states, iters_done, history, last_res, wx_ee = _newton_fused_early_exit(
                 cell, x, config, h0=h0, cu_seqlens=cu_seqlens, block_table=block_table
             )
+            if last_res is None and (stats is not None or config.residual_fail is not None):
+                last_res = _fused_known_residual(
+                    cell,
+                    x,
+                    states,
+                    wx_ee,
+                    h0=h0,
+                    cu_seqlens=cu_seqlens,
+                    block_table=block_table,
+                )
             _fill_stats(
                 cell,
                 x,
@@ -421,12 +446,36 @@ def _newton_solve(
                 known_residual=last_res,
                 cu_seqlens=cu_seqlens,
                 block_table=block_table,
+                wx=wx_ee,
             )
             return states
-        states = _newton_fused(
-            cell, x, config, h0=h0, cu_seqlens=cu_seqlens, block_table=block_table
+        residual_buf: list[float | Tensor] = []
+        need_fill = not compiling and (stats is not None or config.residual_fail is not None)
+        from pararnn.cells.para_cfc import ParaCfC
+
+        want_res = need_fill and (
+            isinstance(cell, ParaCfC)
+            or (isinstance(cell, ParaSLSTM) and getattr(cell, "mix", None) == "diag")
         )
-        if not compiling:
+        states, wx_fused = _newton_fused(
+            cell,
+            x,
+            config,
+            h0=h0,
+            cu_seqlens=cu_seqlens,
+            block_table=block_table,
+            residual_max_out=residual_buf if want_res else None,
+        )
+        if need_fill:
+            known = residual_buf[0] if residual_buf else _fused_known_residual(
+                cell,
+                x,
+                states,
+                wx_fused,
+                h0=h0,
+                cu_seqlens=cu_seqlens,
+                block_table=block_table,
+            )
             _fill_stats(
                 cell,
                 x,
@@ -435,8 +484,10 @@ def _newton_solve(
                 config,
                 iters=config.max_iters,
                 stats=stats,
+                known_residual=known,
                 cu_seqlens=cu_seqlens,
                 block_table=block_table,
+                wx=wx_fused,
             )
         return states
 
@@ -549,6 +600,38 @@ def _newton_forward_pure(
     return states, iters_done, history, last_res, residual_is_current
 
 
+def _slstm_chunk_pack_ok(cell: nn.Module, x: Tensor, config: NewtonConfig, length: int) -> bool:
+    """Whether ``chunk_len`` can pack N windows into one fused time-loop walk."""
+    if not isinstance(cell, ParaSLSTM) or getattr(cell, "mix", None) != "diag":
+        return False
+    if length not in FUSED_WINDOW_LENS:
+        return False
+    if not x.is_cuda:
+        return False
+    if config.scan_backend not in ("auto", "fused"):
+        return False
+    if config.coords == "log":
+        return False
+    if config.fused_early_exit:
+        return False
+    return True
+
+
+def _slstm_eq26_pack_ok(
+    cell: nn.Module, x: Tensor, length: int, backend: str
+) -> bool:
+    """Whether eq. 2.6 can reverse a chunk pack in one ``slstm_eq26_window_fused``."""
+    if not isinstance(cell, ParaSLSTM) or getattr(cell, "mix", None) != "diag":
+        return False
+    if length not in FUSED_WINDOW_LENS:
+        return False
+    if not x.is_cuda:
+        return False
+    if backend not in ("auto", "triton", "fused"):
+        return False
+    return True
+
+
 def _newton_chunked(
     cell: nn.Module,
     x: Tensor,
@@ -561,21 +644,91 @@ def _newton_chunked(
 
     Span is linear in the number of chunks. Each window is the usual Alg. 1
     (eager / triton / fused). ``chunk_len=64`` from T=64 K=3 at ``d_h=256``.
+
+    Peak discipline: one full ``S*`` buffer written in place (no ``cat`` of
+    per-window clones); ``W_x`` GEMM only on the live window; fail-rail
+    residual is ``max`` over window residuals (no second full-T ``wx``).
+
+    Diag fused CUDA: packs ``_SLSTM_CHUNK_PACK_TILES`` windows into one
+    ``fused_time_loop`` walk (streamed ``W_x`` of size ``pack·C``) so host
+    launch count drops from ``T/C`` to ``ceil(T/(pack·C))``.
     """
     length = int(config.chunk_len)
-    inner = replace(config, chunk_len=None)
-    parts: list[Tensor] = []
+    batch, time, _ = x.shape
+    states = _zero_state_like_input(cell, x)
     carry = h0
     iters_done = 0
-    for t0 in range(0, x.shape[1], length):
-        chunk_stats = NewtonStats() if stats is not None else None
-        piece = _newton_forward(cell, x[:, t0 : t0 + length], inner, h0=carry, stats=chunk_stats)
-        parts.append(piece)
-        carry = piece[:, -1]
-        if chunk_stats is not None:
-            iters_done += chunk_stats.iters
-    states = torch.cat(parts, dim=1)
-    _fill_stats(cell, x, states, h0, config, iters=iters_done, stats=stats)
+    max_res = float("-inf")
+    have_res = False
+
+    if _slstm_chunk_pack_ok(cell, x, config, length):
+        pack_len = _SLSTM_CHUNK_PACK_TILES * length
+        inner = replace(
+            config,
+            chunk_len=None,
+            fused_time_loop=True,
+            fused_window_len=length,
+        )
+        if not torch.compiler.is_compiling() and log.isEnabledFor(logging.DEBUG):
+            log.debug(
+                "newton_chunked_slstm_pack",
+                extra={
+                    "seq_len": time,
+                    "batch": batch,
+                    "chunk_len": length,
+                    "pack_tiles": _SLSTM_CHUNK_PACK_TILES,
+                    "pack_len": pack_len,
+                    "n_packs": (time + pack_len - 1) // pack_len,
+                },
+            )
+        for t0 in range(0, time, pack_len):
+            t1 = min(t0 + pack_len, time)
+            chunk_stats = (
+                NewtonStats() if (stats is not None or config.residual_fail is not None) else None
+            )
+            piece = _newton_forward(
+                cell, x[:, t0:t1], inner, h0=carry, stats=chunk_stats
+            )
+            states[:, t0:t1].copy_(piece)
+            carry = states[:, t1 - 1]
+            del piece
+            if chunk_stats is not None:
+                iters_done += chunk_stats.iters
+                r = float(chunk_stats.max_residual)
+                if math.isfinite(r):
+                    max_res = max(max_res, r)
+                    have_res = True
+    else:
+        inner = replace(config, chunk_len=None)
+        for t0 in range(0, time, length):
+            t1 = min(t0 + length, time)
+            chunk_stats = (
+                NewtonStats() if (stats is not None or config.residual_fail is not None) else None
+            )
+            piece = _newton_forward(
+                cell, x[:, t0:t1], inner, h0=carry, stats=chunk_stats
+            )
+            states[:, t0:t1].copy_(piece)
+            carry = states[:, t1 - 1]
+            del piece
+            if chunk_stats is not None:
+                iters_done += chunk_stats.iters
+                r = float(chunk_stats.max_residual)
+                if math.isfinite(r):
+                    max_res = max(max_res, r)
+                    have_res = True
+
+    known = max_res if have_res else None
+    _fill_stats(
+        cell,
+        x,
+        states,
+        h0,
+        config,
+        iters=iters_done,
+        stats=stats,
+        known_residual=known,
+    )
     return states
 
 
@@ -589,9 +742,10 @@ def _fill_stats(
     iters: int,
     stats: NewtonStats | None,
     residual_history: list[float] | tuple[float, ...] = (),
-    known_residual: float | None = None,
+    known_residual: float | Tensor | None = None,
     cu_seqlens: Tensor | None = None,
     block_table: Tensor | None = None,
+    wx: Tensor | None = None,
 ) -> None:
     if torch.compiler.is_compiling():
         return
@@ -601,10 +755,20 @@ def _fill_stats(
     if block_table is not None and h0 is not None:
         h0_use = h0.index_select(0, block_table.to(device=h0.device, dtype=torch.long))
     if known_residual is None:
-        pred = cell.step(_prepend(states, h0_use, cu_seqlens), x)
+        # Default residual_fail re-evals F(H*) once. Fused ParaCfC / diag
+        # ParaSLSTM prefer Triton ``*_residual_amax`` via ``known_residual``.
+        # Other cells reuse the fused GEMM when the caller passes ``wx``.
+        h_prev = _prepend(states, h0_use, cu_seqlens)
+        if wx is not None:
+            pred = cell.step(h_prev, x, wx=wx)
+        else:
+            pred = cell.step(h_prev, x)
         res = float((pred - states).detach().abs().amax())
+    elif isinstance(known_residual, Tensor):
+        # 0-d (or reduce) CUDA amax — single D2H at the fail/log boundary.
+        res = float(known_residual.detach().float().amax().item())
     else:
-        res = known_residual
+        res = float(known_residual)
     hist = tuple(residual_history)
     if stats is not None:
         stats.max_residual = res
@@ -644,11 +808,21 @@ def _newton_fused(
     h0: Tensor | None = None,
     cu_seqlens: Tensor | None = None,
     block_table: Tensor | None = None,
-) -> Tensor:
+    residual_max_out: list[float | Tensor] | None = None,
+) -> tuple[Tensor, Tensor]:
     """Alg. 1 with cell+J+scan in Triton. ``W_x(x)`` is still one PyTorch GEMM.
 
     Fused kernels are ``pararnn::newton_*_fused`` custom ops (``register_fake``)
     so Dynamo does not trace into Triton. Eq. 2.6 stays on ``_NewtonFixedPoint``.
+
+    ``residual_max_out``: ParaCfC / diag ParaSLSTM — append final ``max |F(H*)|``
+    (0-d tensor for SLSTM) so the fail rail / ``NewtonStats`` skip a host
+    ``cell.step``.
+
+    Returns
+    -------
+    states, wx
+        Solved trajectory and the input affine reused by ``_fill_stats``.
     """
     wx = _input_affine(cell, x)
     if wx is None:
@@ -673,11 +847,12 @@ def _newton_fused(
                 "fused_window_len": window,
                 "block_table": block_table is not None,
                 "fused_early_exit": config.fused_early_exit,
+                "residual_max_out": residual_max_out is not None,
             },
         )
     from pararnn.kernels.fused_newton import fused_newton
 
-    return fused_newton(
+    states = fused_newton(
         cell,
         wx,
         max_iters=config.max_iters,
@@ -690,7 +865,10 @@ def _newton_fused(
         fused_window_len=window,
         cu_seqlens=cu_seqlens,
         block_table=block_table,
+        dt=_cfc_dt(cell, x),
+        residual_max_out=residual_max_out,
     )
+    return states, wx
 
 
 def _newton_fused_early_exit(
@@ -701,11 +879,13 @@ def _newton_fused_early_exit(
     h0: Tensor | None = None,
     cu_seqlens: Tensor | None = None,
     block_table: Tensor | None = None,
-) -> tuple[Tensor, int, list[float], float]:
-    """Experimental fused path: host ``max|F|`` after each Newton step.
+) -> tuple[Tensor, int, list[float], float | None, Tensor]:
+    """Experimental fused path: GPU ``max|r_loc|`` after each cell kernel.
 
-    Bypasses the fixed-K custom op. Variable ``iters`` — train/DDP/compile
-    should keep ``fused_early_exit=False``.
+    Stops before the scan/ω update when the Newton residual is already below
+    ``residual_atol``. One D2H sync per checked iter (Python ``break``);
+    no second ``cell.step``. Variable ``iters`` — train/DDP/compile should
+    keep ``fused_early_exit=False``.
     """
     wx = _input_affine(cell, x)
     if wx is None:
@@ -714,16 +894,6 @@ def _newton_fused_early_exit(
     if atol is None:
         raise ValueError("fused_early_exit requires residual_atol")
     history: list[float] = []
-    h0_use = h0
-    if block_table is not None and h0 is not None:
-        h0_use = h0.index_select(0, block_table.to(device=h0.device, dtype=torch.long))
-
-    def residual_fn(states: Tensor) -> float:
-        pred = cell.step(_prepend(states, h0_use, cu_seqlens), x, wx=wx)
-        res = float((pred - states).detach().abs().amax())
-        history.append(res)
-        return res
-
     iters_done_out: list[int] = []
     from pararnn.kernels.fused_newton import fused_newton
 
@@ -754,12 +924,89 @@ def _newton_fused_early_exit(
         cu_seqlens=cu_seqlens,
         block_table=block_table,
         early_exit_atol=float(atol),
-        residual_fn=residual_fn,
+        residual_history=history,
         iters_done_out=iters_done_out,
+        dt=_cfc_dt(cell, x),
     )
     iters_done = int(iters_done_out[0]) if iters_done_out else int(config.max_iters)
-    last_res = history[-1] if history else float("nan")
-    return states, iters_done, history, last_res
+    # Only trust history residual when we stopped early (it is max|F| of H*).
+    last_res = history[-1] if history and iters_done < int(config.max_iters) else None
+    return states, iters_done, history, last_res, wx
+
+
+def _fused_known_residual(
+    cell: nn.Module,
+    x: Tensor,
+    states: Tensor,
+    wx: Tensor | None,
+    *,
+    h0: Tensor | None,
+    cu_seqlens: Tensor | None,
+    block_table: Tensor | None,
+) -> float | Tensor | None:
+    """Cheap fused ``max |F(H*)|`` for ParaCfC / diag ParaSLSTM fail rails.
+
+    Skips the post-solve ``cell.step`` in ``_fill_stats`` when the fail rail
+    or ``NewtonStats`` needs a number. Other cells return ``None`` (eager
+    residual path keeps reusing ``wx`` when provided). CfC / SLSTM amax
+    helpers return a 0-d CUDA tensor; ``_fill_stats`` syncs once via ``.item()``.
+    """
+    from pararnn.cells.para_cfc import ParaCfC
+
+    if wx is None:
+        return None
+    if isinstance(cell, ParaCfC):
+        from pararnn.kernels.newton_cfc import cfc_residual_amax
+
+        if getattr(cell, "gate_mix", "input") != "input":
+            return None
+        dt = _cfc_dt(cell, x)
+        if dt is None:
+            return None
+        return cfc_residual_amax(
+            states,
+            wx,
+            cell.clipped_u(),
+            dt,
+            h0=h0,
+            no_gate=getattr(cell, "update", "convex") == "no_gate",
+            cu_seqlens=cu_seqlens,
+            block_table=block_table,
+        )
+    if isinstance(cell, ParaSLSTM) and getattr(cell, "mix", None) == "diag":
+        from pararnn.kernels.newton_slstm import slstm_residual_amax
+
+        return slstm_residual_amax(
+            states,
+            wx,
+            cell.clipped_r(),
+            h0=h0,
+            eps=float(cell.eps),
+            block_table=block_table,
+        )
+    return None
+
+
+def _cfc_fused_known_residual(
+    cell: nn.Module,
+    x: Tensor,
+    states: Tensor,
+    wx: Tensor | None,
+    *,
+    h0: Tensor | None,
+    cu_seqlens: Tensor | None,
+    block_table: Tensor | None,
+) -> float | None:
+    """Alias for ``_fused_known_residual`` (older CfC call sites)."""
+    return _fused_known_residual(
+        cell,
+        x,
+        states,
+        wx,
+        h0=h0,
+        cu_seqlens=cu_seqlens,
+        block_table=block_table,
+    )
 
 
 def _eq26_vjp(
@@ -837,7 +1084,105 @@ def _eq26_vjp(
             mu = reverse_factor_scan_slstm_head(cell, h_prev, partial, wx=wx)
             h0_vjp = slstm_head_t0_vjp(cell, h_prev, mu, wx=wx)
         packed = uses_packed_vjp(cell)
-        grad_x, param_grads = cell_vjp(cell, h_prev, x, mu, packed=packed)
+        grad_x, param_grads = cell_vjp(cell, h_prev, x, mu, packed=packed, wx=wx)
+        grad_h0 = None if h0 is None else h0_vjp
+        return grad_x, param_grads, grad_h0
+
+    # ParaSLSTM mix=diag: Triton block4 J rematerialize (skips eager step_and_jacobian).
+    if (
+        isinstance(cell, ParaSLSTM)
+        and cell.mix == "diag"
+        and backend in ("triton", "fused")
+        and jacobian in ("auto", "analytic")
+        and x.is_cuda
+        and cu_seqlens is None
+    ):
+        from pararnn.solvers.vjp import _align_grads, _clip_mask, _linear_vjp
+
+        wx = _input_affine(cell, x)
+        if wx is None:
+            raise TypeError("ParaSLSTM fused reverse needs cell.W_x")
+        time = int(x.shape[1])
+        # Window lengths: remat J + reverse + packed VJP in one launch.
+        if time in FUSED_WINDOW_LENS:
+            from pararnn.kernels.vjp_slstm import slstm_eq26_window_fused
+
+            with torch.no_grad():
+                g_wx, g_r, h0_vjp = slstm_eq26_window_fused(
+                    h_prev,
+                    wx,
+                    cell.clipped_r(),
+                    partial,
+                    float(cell.eps),
+                )
+            g_r = g_r * _clip_mask(cell.R, cell.max_recurrent_norm)
+            grad_x, grad_w, grad_b = _linear_vjp(cell.W_x, x, g_wx)
+            grad_x, param_grads = _align_grads(
+                cell,
+                grad_x,
+                {
+                    "R": g_r,
+                    "W_x.weight": grad_w,
+                    "W_x.bias": grad_b,
+                },
+            )
+            grad_h0 = None if h0 is None else h0_vjp
+            return grad_x, param_grads, grad_h0
+        from pararnn.kernels.newton_slstm import slstm_block4_jacobian
+
+        with torch.no_grad():
+            jac = slstm_block4_jacobian(
+                h_prev,
+                wx,
+                cell.clipped_r(),
+                eps=float(cell.eps),
+            )
+            mu = _reverse_scan(
+                jac, partial, backend=backend, structure="block4", cu_seqlens=cu_seqlens
+            )
+        packed = uses_packed_vjp(cell)
+        grad_x, param_grads = cell_vjp(cell, h_prev, x, mu, packed=packed, wx=wx)
+        h0_vjp = _t0_state_vjp(jac, mu)
+        grad_h0 = None if h0 is None else h0_vjp
+        return grad_x, param_grads, grad_h0
+
+    # ParaCfC gate_mix=input: Triton J rematerialize (skips eager step_with_jacobian).
+    from pararnn.cells.para_cfc import ParaCfC
+
+    if (
+        isinstance(cell, ParaCfC)
+        and getattr(cell, "gate_mix", "input") == "input"
+        and getattr(cell, "update", "convex") in ("convex", "no_gate")
+        and backend in ("triton", "fused")
+        and jacobian in ("auto", "analytic")
+        and x.is_cuda
+    ):
+        from pararnn.cells.para_cfc import split_cfc_input
+        from pararnn.kernels.vjp_cfc import cfc_diag_jacobian
+
+        wx = _input_affine(cell, x)
+        if wx is None:
+            raise TypeError("ParaCfC fused reverse needs project_wx / W_xb")
+        _feat, dt = split_cfc_input(x)
+        no_gate = getattr(cell, "update", "convex") == "no_gate"
+        with torch.no_grad():
+            jac = cfc_diag_jacobian(
+                h_prev,
+                wx,
+                dt.squeeze(-1),
+                cell.clipped_u(),
+                no_gate=no_gate,
+            )
+            mu = _reverse_scan(
+                jac, partial, backend=backend, structure="diag", cu_seqlens=cu_seqlens
+            )
+        packed = uses_packed_vjp(cell)
+        grad_x, param_grads = cell_vjp(cell, h_prev, x, mu, packed=packed, wx=wx)
+        if cu_seqlens is None:
+            h0_vjp = _t0_state_vjp(jac, mu)
+        else:
+            starts = validate_cu_seqlens(cu_seqlens, states.shape[1])[:-1]
+            h0_vjp = _state_vjp_at_times(jac, mu, starts.to(device=jac.device))[0]
         grad_h0 = None if h0 is None else h0_vjp
         return grad_x, param_grads, grad_h0
 
@@ -866,9 +1211,24 @@ def _eq26_vjp(
     return grad_x, param_grads, grad_h0
 
 
+def _ift_window_len(config: NewtonConfig) -> int | None:
+    """Tile length for windowed eq. 2.6, or ``None`` for a global reverse scan.
+
+    ``chunk_len`` and ``fused_time_loop`` use the same window; both must
+    reverse with carry ``∇_{h0}`` so peak ``J`` stays ``O(C)`` on long ``T``.
+    """
+    if config.chunk_len is not None:
+        return int(config.chunk_len)
+    if config.fused_time_loop:
+        if config.fused_window_len is not None:
+            return int(config.fused_window_len)
+        return int(FUSED_WINDOW_DEFAULT)
+    return None
+
+
 def _eq26_vjp_chunked(
     cell: nn.Module,
-    states: Tensor,
+    states: Tensor | None,
     x: Tensor,
     partial: Tensor,
     *,
@@ -877,11 +1237,17 @@ def _eq26_vjp_chunked(
     jacobian: str = "auto",
     jac_structure: str | None = None,
     h0: Tensor | None = None,
+    remat_config: NewtonConfig | None = None,
 ) -> tuple[Tensor | None, tuple[Tensor | None, ...], Tensor | None]:
-    """Eq. 2.6 on the same windows as ``_newton_chunked``.
+    """Eq. 2.6 on the same windows as ``_newton_chunked`` / ``fused_time_loop``.
 
     Reverse order: ``∇_{h0}`` of window ``i+1`` adds to ``∂L/∂S`` at the last
     step of window ``i`` (that step is the next window's ``h0``).
+
+    ``remat_config`` : Level-2 windowed path — ``states`` is ``None``; each
+    tile's ``H*`` is rematerialized under ``no_grad``. Diag fused CUDA packs
+    ``_SLSTM_CHUNK_PACK_TILES`` windows per remat walk and per eq. 2.6 reverse
+    (peak ``O(pack·C)``; one ``slstm_eq26_states_fused`` per pack).
     """
     length = int(chunk_len)
     time = int(x.shape[1])
@@ -890,26 +1256,92 @@ def _eq26_vjp_chunked(
     acc_params: list[Tensor | None] = [None] * n_params
     carry_h0 = None
     starts = list(range(0, time, length))
-    for t0 in reversed(starts):
-        t1 = min(t0 + length, time)
-        piece = states[:, t0:t1]
+
+    newton_pack = remat_config is not None and _slstm_chunk_pack_ok(
+        cell, x, remat_config, length
+    )
+    eq26_pack = _slstm_eq26_pack_ok(cell, x, length, backend)
+    pack_len = _SLSTM_CHUNK_PACK_TILES * length if (newton_pack or eq26_pack) else length
+    pack_inner: NewtonConfig | None = None
+    leaf_inner: NewtonConfig | None = None
+    carries: list[Tensor | None] | None = None
+
+    if remat_config is not None:
+        if states is not None:
+            raise ValueError("remat_config requires states=None")
+        leaf_inner = replace(
+            remat_config,
+            chunk_len=None,
+            fused_time_loop=False,
+            recompute=False,
+            residual_fail=None,
+            picard_adapt=False,
+        )
+        if newton_pack:
+            pack_inner = replace(
+                remat_config,
+                chunk_len=None,
+                fused_time_loop=True,
+                fused_window_len=length,
+                recompute=False,
+                residual_fail=None,
+                picard_adapt=False,
+            )
+        # Remat seeds: pack path stores one carry per pack boundary
+        # (``carries[p0 // pack_len]``). Per-window ends were ~T/C host
+        # ``aten::copy_`` launches on the fbwd critical path.
+        carries = [h0]
+        with torch.no_grad():
+            if newton_pack:
+                assert pack_inner is not None
+                for p0 in range(0, time, pack_len):
+                    p1 = min(p0 + pack_len, time)
+                    piece = _newton_forward(
+                        cell, x[:, p0:p1], pack_inner, h0=carries[-1], stats=None
+                    )
+                    if p1 < time:
+                        carries.append(piece[:, -1].contiguous())
+                    del piece
+            else:
+                assert leaf_inner is not None
+                for t0 in starts:
+                    t1 = min(t0 + length, time)
+                    piece = _newton_forward(
+                        cell, x[:, t0:t1], leaf_inner, h0=carries[-1], stats=None
+                    )
+                    carries.append(piece[:, -1].contiguous())
+                    del piece
+
+    def _accumulate_window(
+        t0: int,
+        t1: int,
+        piece: Tensor,
+        h0_w: Tensor | None,
+        *,
+        free_piece: bool,
+    ) -> None:
+        nonlocal acc_x, carry_h0
         xw = x[:, t0:t1]
         partial_w = partial[:, t0:t1]
         if carry_h0 is not None:
             partial_w = partial_w.clone()
             partial_w[:, -1] = partial_w[:, -1] + carry_h0
-        h0_w = h0 if t0 == 0 else states[:, t0 - 1]
+        piece_c = piece if piece.is_contiguous() else piece.contiguous()
+        xw_c = xw if xw.is_contiguous() else xw.contiguous()
+        partial_c = partial_w if partial_w.is_contiguous() else partial_w.contiguous()
         gx, pgrads, gh0 = _eq26_vjp(
             cell,
-            piece,
-            xw,
-            partial_w,
+            piece_c,
+            xw_c,
+            partial_c,
             backend=backend,
             jacobian=jacobian,
             jac_structure=jac_structure,
             h0=h0_w,
         )
         carry_h0 = gh0
+        if free_piece:
+            del piece, piece_c
         if gx is not None:
             if acc_x is None:
                 acc_x = x.new_zeros(x.shape)
@@ -918,6 +1350,135 @@ def _eq26_vjp_chunked(
             if g is None:
                 continue
             acc_params[i] = g if acc_params[i] is None else acc_params[i] + g
+
+    def _accumulate_eq26_pack(
+        p0: int,
+        p1: int,
+        piece: Tensor,
+        h0_pack: Tensor | None,
+        *,
+        free_piece: bool,
+    ) -> None:
+        """One ``slstm_eq26_states_fused`` over ``[p0, p1)`` + one ``W_x`` VJP."""
+        nonlocal acc_x, carry_h0
+        from pararnn.kernels.vjp_slstm import slstm_eq26_states_fused
+        from pararnn.solvers.vjp import _align_grads, _clip_mask, _linear_vjp
+
+        xw = x[:, p0:p1]
+        partial_w = partial[:, p0:p1]
+        wx = _input_affine(cell, xw)
+        if wx is None:
+            raise TypeError("ParaSLSTM fused eq. 2.6 pack needs cell.W_x")
+        with torch.no_grad():
+            # Zero-copy: H* + h0 strides + in-kernel μ-carry (no prepend / clone).
+            g_wx, g_r, h0_vjp = slstm_eq26_states_fused(
+                piece,
+                h0_pack,
+                wx,
+                cell.clipped_r(),
+                partial_w,
+                float(cell.eps),
+                mu_carry=carry_h0,
+            )
+        g_r = g_r * _clip_mask(cell.R, cell.max_recurrent_norm)
+        gx, grad_w, grad_b = _linear_vjp(cell.W_x, xw, g_wx)
+        gx, pgrads = _align_grads(
+            cell,
+            gx,
+            {
+                "R": g_r,
+                "W_x.weight": grad_w,
+                "W_x.bias": grad_b,
+            },
+        )
+        carry_h0 = h0_vjp
+        if free_piece:
+            del piece
+        if gx is not None:
+            if acc_x is None:
+                acc_x = x.new_zeros(x.shape)
+            acc_x[:, p0:p1] = gx
+        for i, g in enumerate(pgrads):
+            if g is None:
+                continue
+            acc_params[i] = g if acc_params[i] is None else acc_params[i] + g
+
+    if eq26_pack:
+        if remat_config is not None:
+            assert carries is not None
+            for p0 in reversed(list(range(0, time, pack_len))):
+                p1 = min(p0 + pack_len, time)
+                if newton_pack:
+                    h0_pack = carries[p0 // pack_len]
+                else:
+                    # Leaf remat seeds are still per-window.
+                    h0_pack = carries[p0 // length]
+                remat_cfg = pack_inner if newton_pack else leaf_inner
+                assert remat_cfg is not None
+                with torch.no_grad():
+                    if newton_pack:
+                        pack_states = _newton_forward(
+                            cell, x[:, p0:p1], remat_cfg, h0=h0_pack, stats=None
+                        )
+                    else:
+                        # Remat window-by-window into a pack buffer.
+                        pack_states = _zero_state_like_input(cell, x[:, p0:p1])
+                        carry = h0_pack
+                        for w0 in range(p0, p1, length):
+                            w1 = min(w0 + length, p1)
+                            piece = _newton_forward(
+                                cell, x[:, w0:w1], remat_cfg, h0=carry, stats=None
+                            )
+                            pack_states[:, w0 - p0 : w1 - p0] = piece
+                            carry = piece[:, -1]
+                            del piece
+                _accumulate_eq26_pack(p0, p1, pack_states, h0_pack, free_piece=True)
+        else:
+            assert states is not None
+            for p0 in reversed(list(range(0, time, pack_len))):
+                p1 = min(p0 + pack_len, time)
+                piece = states[:, p0:p1]
+                h0_pack = h0 if p0 == 0 else states[:, p0 - 1]
+                _accumulate_eq26_pack(p0, p1, piece, h0_pack, free_piece=False)
+    elif newton_pack and remat_config is not None:
+        assert carries is not None and pack_inner is not None
+        for p0 in reversed(list(range(0, time, pack_len))):
+            p1 = min(p0 + pack_len, time)
+            win_starts = list(range(p0, p1, length))
+            h0_pack = carries[p0 // pack_len]
+            with torch.no_grad():
+                pack_states = _newton_forward(
+                    cell, x[:, p0:p1], pack_inner, h0=h0_pack, stats=None
+                )
+            for t0 in reversed(win_starts):
+                t1 = min(t0 + length, p1)
+                piece = pack_states[:, t0 - p0 : t1 - p0]
+                # Window h0 from rematerialized pack (pack-boundary seed only).
+                h0_w = (
+                    h0_pack
+                    if t0 == p0
+                    else pack_states[:, t0 - p0 - 1]
+                )
+                _accumulate_window(t0, t1, piece, h0_w, free_piece=False)
+            del pack_states
+    else:
+        for idx, t0 in enumerate(reversed(starts)):
+            t1 = min(t0 + length, time)
+            if remat_config is not None:
+                assert carries is not None and leaf_inner is not None
+                win_i = len(starts) - 1 - idx
+                h0_w = carries[win_i]
+                with torch.no_grad():
+                    piece = _newton_forward(
+                        cell, x[:, t0:t1], leaf_inner, h0=h0_w, stats=None
+                    )
+                _accumulate_window(t0, t1, piece, h0_w, free_piece=True)
+            else:
+                assert states is not None
+                piece = states[:, t0:t1]
+                h0_w = h0 if t0 == 0 else states[:, t0 - 1]
+                _accumulate_window(t0, t1, piece, h0_w, free_piece=False)
+
     grad_h0 = None if h0 is None else carry_h0
     return acc_x, tuple(acc_params), grad_h0
 
@@ -957,7 +1518,7 @@ def _wx_if_analytic(cell: nn.Module, x: Tensor, jacobian: str) -> Tensor | None:
 
 
 def _input_affine(cell: nn.Module, x: Tensor) -> Tensor | None:
-    """Input affine for Newton; ``project_wx`` when present (CfC packs Δt)."""
+    """Input affine for Newton; ``project_wx`` when present (CfC: 3-wide pack)."""
     project = getattr(cell, "project_wx", None)
     if callable(project):
         return project(x)
@@ -965,6 +1526,16 @@ def _input_affine(cell: nn.Module, x: Tensor) -> Tensor | None:
     if lin is None:
         return None
     return lin(x)
+
+
+def _cfc_dt(cell: nn.Module, x: Tensor) -> Tensor | None:
+    """Per-step Δt ``(B, T)`` for fused ParaCfC; ``None`` for other cells."""
+    from pararnn.cells.para_cfc import ParaCfC, split_cfc_input
+
+    if not isinstance(cell, ParaCfC):
+        return None
+    _feat, dt = split_cfc_input(x)
+    return dt.squeeze(-1).contiguous()
 
 
 def _zero_state_like_input(cell: nn.Module, x: Tensor) -> Tensor:

@@ -377,16 +377,7 @@ class ParaSLSTM(nn.Module):
 
     def _jac_diag(self, acts: _SLSTMActs) -> Tensor:
         r = self.clipped_r()
-        rows = self._jac_channelwise(acts, r[0], r[1], r[2], r[3])
-        return torch.stack(
-            (
-                torch.stack(rows[0:4], dim=-2),
-                torch.stack(rows[4:8], dim=-2),
-                torch.stack(rows[8:12], dim=-2),
-                torch.stack(rows[12:16], dim=-2),
-            ),
-            dim=-3,
-        )
+        return self._jac_channelwise(acts, r[0], r[1], r[2], r[3])
 
     def _jac_channelwise(
         self,
@@ -395,8 +386,8 @@ class ParaSLSTM(nn.Module):
         r_f: Tensor,
         r_z: Tensor,
         r_o: Tensor,
-    ) -> tuple[Tensor, ...]:
-        """4×4 per channel. ``r_*`` are ∂pre_g/∂h (diag mix: the vector ``R_g``)."""
+    ) -> Tensor:
+        """4×4 per channel into one ``(..., 4, 4, d_h)`` buffer (no zero fill tensor)."""
         alpha = acts.alpha
         beta = 1.0 - alpha
         dm_dh = alpha * r_f + beta * r_i
@@ -406,44 +397,32 @@ class ParaSLSTM(nn.Module):
         df_dh = acts.f * (r_f - dm_dh)
         dz_dh = (1.0 - acts.z.square()) * r_z
         do_dh = acts.o * (1.0 - acts.o) * r_o
-        zeros = torch.zeros_like(acts.f)
-        j_cc = acts.f
-        j_cn = zeros
         j_cm = df_dm * acts.c + di_dm * acts.z
         j_ch = df_dh * acts.c + di_dh * acts.z + acts.i * dz_dh
-        j_nc = zeros
-        j_nn = acts.f
         j_nm = df_dm * acts.n + di_dm
         j_nh = df_dh * acts.n + di_dh
-        j_mc = zeros
-        j_mn = zeros
-        j_mm = alpha
-        j_mh = dm_dh
         inv = acts.o / acts.denom
         dn = -acts.o * acts.c_new / acts.denom.square()
         du = acts.c_new / acts.denom
-        j_hc = inv * j_cc
-        j_hn = dn * j_nn
+        j_hc = inv * acts.f
+        j_hn = dn * acts.f
         j_hm = inv * j_cm + dn * j_nm
         j_hh = inv * j_ch + dn * j_nh + du * do_dh
-        return (
-            j_cc,
-            j_cn,
-            j_cm,
-            j_ch,
-            j_nc,
-            j_nn,
-            j_nm,
-            j_nh,
-            j_mc,
-            j_mn,
-            j_mm,
-            j_mh,
-            j_hc,
-            j_hn,
-            j_hm,
-            j_hh,
-        )
+        # Structural zeros stay zero from the single allocation.
+        jac = acts.f.new_zeros(*acts.f.shape[:-1], 4, 4, acts.f.shape[-1])
+        jac[..., 0, 0, :] = acts.f
+        jac[..., 0, 2, :] = j_cm
+        jac[..., 0, 3, :] = j_ch
+        jac[..., 1, 1, :] = acts.f
+        jac[..., 1, 2, :] = j_nm
+        jac[..., 1, 3, :] = j_nh
+        jac[..., 2, 2, :] = alpha
+        jac[..., 2, 3, :] = dm_dh
+        jac[..., 3, 0, :] = j_hc
+        jac[..., 3, 1, :] = j_hn
+        jac[..., 3, 2, :] = j_hm
+        jac[..., 3, 3, :] = j_hh
+        return jac
 
     def _jac_head(self, acts: _SLSTMActs) -> Tensor:
         r = self.clipped_r_head()
@@ -528,10 +507,12 @@ class ParaSLSTM(nn.Module):
 
 
 def _maximum_subgrad_left(left: Tensor, right: Tensor) -> Tensor:
-    """∂maximum(left, right)/∂left. Ties split 0.5 (PyTorch ``maximum``)."""
-    gt = (left > right).to(dtype=left.dtype)
-    eq = (left == right).to(dtype=left.dtype)
-    return gt + 0.5 * eq
+    """∂maximum(left, right)/∂left. Ties split 0.5 (PyTorch ``maximum``).
+
+    Compare masks stay in ``left.dtype`` so fp16/bf16 paths skip a float32
+    ``where`` promote + ``.to`` downcast (Python ``1.0``/``0.5`` scalars).
+    """
+    return (left > right).to(left.dtype) + 0.5 * (left == right).to(left.dtype)
 
 
 class _SLSTMActs(NamedTuple):

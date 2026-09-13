@@ -15,67 +15,113 @@ from pararnn.solvers.slstm_picard import slstm_picard_init, slstm_zero_hidden_in
 
 log = logging.getLogger("pararnn.solvers.newton")
 
-# Auto Picard rungs (slstm_auto_picard). Train adapt climbs picard_iters.
-_PICARD_RUNGS = (1, 3, 5)
+# Extra Picard passes above ``slstm_auto_picard(T)`` when ``picard_adapt``
+# climbs after the envelope still misses ``picard_retry_atol``.
+_PICARD_ADAPT_HEADROOM = 2
+
+# Windowed / chunked solve: paper §4.2 / App. D — static P=3 for C≤128.
+_WINDOWED_PICARD = 3
 
 
-def slstm_auto_picard(seq_len: int) -> int:
-    """Library Picard P for ParaSLSTM by sequence length.
+def slstm_auto_picard(
+    seq_len: int,
+    *,
+    chunk_len: int | None = None,
+    fused_time_loop: bool = False,
+) -> int:
+    """Library Picard ``P`` for ParaSLSTM by sequence length.
 
-    Returns 1 if ``T≤64``, 3 if ``T≤2048``, else 5. Measured at
-    ``d_h=256``, ``x_scale=1``, K=3 (para-slstm.md). Explicit
-    ``picard_iters=0`` selects zero-hidden init only. Fallback when
-    ``residual_fail`` fires: raise ``picard_iters`` via ``slstm_picard_next``.
+    Unchunked (global scan): measured SPMD envelope
+    ``P(T) = max(1, ceil(0.75 log2 T - 2))`` at ``d_h=256``, K=3
+    (phase grid through ``T=131072``; covers every finite ``max P*``).
+    Windowed (``chunk_len`` or ``fused_time_loop``): static ``P=3``.
+
+    Explicit ``picard_iters=0`` selects zero-hidden init only. When the
+    envelope still misses ``residual_fail`` / ``picard_retry_atol``,
+    ``slstm_picard_next`` raises ``P`` by one up to envelope + headroom.
 
     Parameters
     ----------
     seq_len : int
         Sequence length ``T`` (``x.shape[1]``).
+    chunk_len : int or None
+        ``NewtonConfig.chunk_len``; any windowed solve uses ``P=3``.
+    fused_time_loop : bool
+        ``NewtonConfig.fused_time_loop``; same static ``P=3``.
 
     Returns
     -------
     int
-        Picard iteration count in ``{1, 3, 5}``.
+        Picard iteration count ``P >= 1``.
     """
-    t = int(seq_len)
-    if t <= 64:
-        return 1
-    if t <= 2048:
-        return 3
-    return 5
+    if chunk_len is not None or fused_time_loop:
+        return _WINDOWED_PICARD
+    t = max(1, int(seq_len))
+    # T<8 → formula ≤0; floor at 1 (Dyck / smoke lengths).
+    return max(1, int(math.ceil(0.75 * math.log2(t) - 2.0)))
 
 
-def slstm_picard_next(picard_iters: int) -> int | None:
-    """Next auto Picard rung after ``picard_iters``.
+def slstm_picard_next(
+    picard_iters: int,
+    seq_len: int | None = None,
+    *,
+    chunk_len: int | None = None,
+    fused_time_loop: bool = False,
+) -> int | None:
+    """Next Picard depth after ``picard_iters`` for ``picard_adapt``.
 
-    Ladder is ``{1, 3, 5}`` (``slstm_auto_picard`` / para-slstm.md).
-    Returns ``None`` when already at the cap (5).
+    Climbs to ``slstm_auto_picard(...)`` when below the envelope, then
+    ``+1`` up to envelope + ``_PICARD_ADAPT_HEADROOM``. Without ``seq_len``,
+    climbs ``+1`` up to a fixed safety cap (envelope at ``T=2**17`` + headroom).
 
     Parameters
     ----------
     picard_iters : int
         Current Picard iteration count.
+    seq_len : int or None
+        Sequence length for the envelope target.
+    chunk_len, fused_time_loop
+        Forwarded to ``slstm_auto_picard`` when resolving the target.
 
     Returns
     -------
     int or None
-        Next rung, or ``None`` if ``picard_iters >= 5``.
+        Next depth, or ``None`` when already at the adapt cap.
     """
     p = int(picard_iters)
-    for rung in _PICARD_RUNGS:
-        if p < rung:
-            return rung
+    if seq_len is not None:
+        target = slstm_auto_picard(
+            seq_len, chunk_len=chunk_len, fused_time_loop=fused_time_loop
+        )
+    else:
+        # Cap matches envelope(131072)=11 + headroom when T is unknown.
+        target = slstm_auto_picard(1 << 17)
+    cap = target + _PICARD_ADAPT_HEADROOM
+    if p < target:
+        return target
+    if p < cap:
+        return p + 1
     return None
 
 
 def _resolve_picard(cell: nn.Module, x: Tensor, config: NewtonConfig) -> NewtonConfig:
     if config.picard_iters is None:
         if isinstance(cell, ParaSLSTM):
-            chosen = slstm_auto_picard(x.shape[1])
+            chosen = slstm_auto_picard(
+                x.shape[1],
+                chunk_len=config.chunk_len,
+                fused_time_loop=bool(config.fused_time_loop),
+            )
             if not torch.compiler.is_compiling():
                 log.debug(
                     "slstm_picard_auto",
-                    extra={"chosen": chosen, "seq_len": x.shape[1], "d_h": cell.d_h},
+                    extra={
+                        "chosen": chosen,
+                        "seq_len": x.shape[1],
+                        "d_h": cell.d_h,
+                        "chunk_len": config.chunk_len,
+                        "fused_time_loop": bool(config.fused_time_loop),
+                    },
                 )
             return replace(config, picard_iters=chosen)
         return replace(config, picard_iters=0)
@@ -123,7 +169,12 @@ def _newton_forward_picard_adapt(
             cell, x, quiet, h0=h0, stats=st, cu_seqlens=cu_seqlens, block_table=block_table
         )
         res = st.max_residual
-        nxt = slstm_picard_next(int(cfg.picard_iters or 0))
+        nxt = slstm_picard_next(
+            int(cfg.picard_iters or 0),
+            int(x.shape[1]),
+            chunk_len=cfg.chunk_len,
+            fused_time_loop=bool(cfg.fused_time_loop),
+        )
         if _picard_retry_needed(res, config) and nxt is not None:
             if not torch.compiler.is_compiling():
                 log.info(
@@ -170,6 +221,18 @@ def _slstm_newton_guess(
     """Zero-hidden, or extra frozen-gate Picard scans. Still O(log T)."""
     pre = wx if wx is not None else cell.W_x(x)
     if config.picard_iters:
+        win = None
+        if config.fused_time_loop:
+            from pararnn.solvers.newton.config import FUSED_WINDOW_DEFAULT
+
+            win = (
+                int(config.fused_window_len)
+                if config.fused_window_len is not None
+                else FUSED_WINDOW_DEFAULT
+            )
+        elif config.chunk_len is not None:
+            # Outer chunking already windows x; inner guess stays full-chunk.
+            win = None
         if not torch.compiler.is_compiling():
             log.debug(
                 "slstm_picard_init",
@@ -178,9 +241,15 @@ def _slstm_newton_guess(
                     "seq_len": x.shape[1],
                     "batch": x.shape[0],
                     "d_h": cell.d_h,
+                    "chunk_len": win,
                 },
             )
         return slstm_picard_init(
-            cell, pre, h0=h0, n_picard=config.picard_iters, cu_seqlens=cu_seqlens
+            cell,
+            pre,
+            h0=h0,
+            n_picard=config.picard_iters,
+            cu_seqlens=cu_seqlens,
+            chunk_len=win,
         )
     return slstm_zero_hidden_init(pre, eps=cell.eps, h0=h0, cu_seqlens=cu_seqlens)

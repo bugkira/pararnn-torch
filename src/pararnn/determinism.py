@@ -82,6 +82,7 @@ def maybe_check_packed_vjp_once(
     *,
     packed: bool,
     vjp_fn,
+    wx: Tensor | None = None,
 ) -> None:
     """On first packed VJP under deterministic algos, re-run and warn on drift.
 
@@ -94,8 +95,8 @@ def maybe_check_packed_vjp_once(
     _CHECKED_VJP = True
     warn_cublas_workspace_once()
     # Second call must see the same inputs; no mutation in packed VJP.
-    _gx2, gp2 = vjp_fn(cell, h_prev, x, mu, packed=packed)
-    _gx1, gp1 = vjp_fn(cell, h_prev, x, mu, packed=packed)
+    _gx2, gp2 = vjp_fn(cell, h_prev, x, mu, packed=packed, wx=wx)
+    _gx1, gp1 = vjp_fn(cell, h_prev, x, mu, packed=packed, wx=wx)
     del _gx1, _gx2
     if _param_grads_bitmatch(gp1, gp2):
         return
