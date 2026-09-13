@@ -13,8 +13,8 @@
 | Update | Mix two attractors \(\mathrm{ff1},\mathrm{ff2}\) | Mix \(h_{t-1}\) with candidate \(n_t\) | para | Continuous-GRU form; keeps channelwise \(J\) |
 | Time gate | \(\sigma(t_a\cdot\mathrm{ts}+t_b)\), \(t_{a,b}\) on \(\mathrm{concat}(x,h)\) | \(\sigma(-(\mathrm{softplus}(f_{\mathrm{pre}})\,\Delta t + W_b(x)))\) | para | \(\Delta t\) as data channel; \(W_b\) features-only → diag \(J\) |
 | Rate | Softplus optional / paper \(\sigma(-f\,t)\) | `softplus` then \(\times\Delta t\) | para | Positive liquid rate |
-| Pack | Separate linears / concat backbone | `W_x`: `(f_pre, c_x)`; `project_wx`: `(f_pre, c_x, Δt, b)` = `4 d_h` | para | Single fused GEMM for Newton |
-| Init | ncps defaults | `W_b.bias=-3`, `W_b.weight=0`; Xavier \(u\); Kaiming `W_x` | numerics | \(a\approx 0.95\) as \(\Delta t\to 0\) |
+| Pack | Separate linears / concat backbone | `W_xb`: feat→`3 d_h` = `(f_pre, c_x, b)` one GEMM; `Δt` separate `(B,T)` | para | One cuBLAS launch; no HBM expand of `Δt` |
+| Init | ncps defaults | Default ``timescale_init='auto'``: log-uniform \(W_b.bias\) over \(\tau\in[\tau_{\min},\tau_{\max}]\) via \(b=-\log(\tau-1)\); ``scalar`` keeps \(W_b.bias=-3\); \(W_b.weight=0\); Xavier \(u\); Kaiming `W_x` | numerics | Multiscale spectrum (LRU / Liquid-S4); scalar recovers \(a\approx 0.95\) as \(\Delta t\to 0\) |
 | Clamp | — | `max_recurrent_norm=0.5` on \(u\)/\(v\) | numerics | App. C.1 |
 | Weights | ncps state dict | Separate | para | Architecturally distinct — task oracle, separate trainings |
 
@@ -34,27 +34,34 @@ State:
   layout_step: "[B, d_h]"; layout_train: "[B, T, d_h]"
 Shapes:
   h,a,n,u,b,f_pre,c_x: "[B, d_h]"
-  dt_exp: "[B, d_h]"           # dt.expand_as(f_pre) or broadcast [B,1]
-  project_wx: "[B, 4*d_h]"
+  dt_exp: "[B, 1]"             # broadcasts over d_h (no materialize)
+  project_wx: "[B, 3*d_h]"
   jac: "[B, T, d_h]"
 Broadcast:
   - "dt [B,1] broadcasts over d_h in softplus(f)*dt + b"
   - "gate_mix=input: a independent of h"
 Parameters:
-  W_x: "Linear(feature_size, 2*d_h, bias=True)"
+  W_x: "compat view: W_xb[0:2*d_h] (f_pre, c_x)"
   W_x_chunk: "[0]=f_pre, [1]=c_x"
-  W_b: "Linear(feature_size, d_h, bias=True)"
-  project_wx: "cat(W_x(feat), dt.expand(..., d_h), W_b(feat)) -> [..., 4*d_h]"
-  project_wx_chunk: "[0]=f_pre, [1]=c_x, [2]=dt, [3]=b"
+  W_b: "compat view: W_xb[2*d_h:3*d_h] (time bias)"
+  W_xb: "Linear(feature_size, 3*d_h, bias=True)"
+  project_wx: "W_xb(feat) -> [..., 3*d_h]; Δt from x / fused dt arg"
+  project_wx_chunk: "[0]=f_pre, [1]=c_x, [2]=b"
   u: "Parameter(d_h)"
   v: "Parameter(d_h) if gate_mix=diag_h else None"
   init:
     W_x.weight: kaiming_uniform
     W_x.bias: zeros
     W_b.weight: zeros
-    W_b.bias: -3.0
+    W_b.bias: "timescale_init=auto|log_uniform: log_uniform_time_bias(d_h, tau_min, tau_max); scalar: time_bias_init (-3)"
+    timescale_init: auto
+    tau_min: 1.0
+    tau_max: 1000.0
+    time_bias_init: -3.0
     u: xavier_gaussian_vec
     v: xavier_gaussian_vec
+  API:
+    configure_timescales: "dt or x → infer τ then rewrite W_b.bias (auto/log_uniform)"
 Constants:
   dt_clamp_min: 1.0e-4
   max_recurrent_norm: 0.5
@@ -78,6 +85,7 @@ Weight_bridge: distinct
 Lab_tests:
   - tests/numerics/test_cfc.py
   - tests/numerics/test_cfc_fidelity.py
+  - tests/numerics/test_cfc_timescale.py
 ```
 
 ## Shapes & broadcasting
@@ -87,7 +95,7 @@ Lab_tests:
 | \(x\) | `(B, feature_size+1)` | last channel \(\Delta t\) |
 | \(\Delta t\) | `(B, 1)` → broadcast `(B, d_h)` | `clamp_min(1e-4)` |
 | \(h,a,n,b,u\) | `(B, d_h)` / \(u\): `(d_h,)` | |
-| `project_wx` | `(B, 4*d_h)` | `(f_pre, c_x, Δt, b)` |
+| `project_wx` | `(B, 3*d_h)` | `(f_pre, c_x, b)`; `Δt` separate |
 
 ## Recurrence
 
@@ -101,6 +109,50 @@ h_t &= a_t \odot h_{t-1} + (1-a_t)\odot n_t.
 \]
 
 `gate_mix='diag_h'`: replace \(f_{\mathrm{pre}}\) inside softplus with \(f_{\mathrm{pre}}+v\odot h_{t-1}\).
+
+## Timescale init (`W_b.bias`)
+
+Scalar \(b\equiv -3\) makes every channel share one memory length. Continuous /
+SSM stacks (LRU, Liquid-S4) put a **log-uniform spectrum** of horizons on the
+diagonal instead.
+
+**Map.** With \(W_b.\mathrm{weight}=0\) and a small softplus rate,
+\(a\approx\sigma(-b)\). Set \(a\approx 1-1/\tau\) for step-horizon \(\tau>1\):
+
+\[
+b = -\log(\tau-1).
+\]
+
+**Modes** (`timescale_init`):
+
+| Mode | Behaviour |
+|------|-----------|
+| `auto` (default) | Log-uniform \(\tau\in[\tau_{\min},\tau_{\max}]\) at construct (`1`…`1000` until data is seen). Call `configure_timescales(dt=…, seq_len=T)` (or `x=…`) to set \(\tau\) from \(\Delta t\). |
+| `log_uniform` | Same spectrum; pin `tau_min` / `tau_max` yourself. |
+| `scalar` | Constant `time_bias_init` (legacy \(-3\), \(a\approx 0.95\) as \(\Delta t\to 0\)). |
+
+**Data-driven range** (`infer_tau_range_from_dt` / `configure_timescales`):
+
+\[
+\tau^{\mathrm{phys}}_{\min}=2\cdot\mathrm{median}(\Delta t),\quad
+\tau^{\mathrm{phys}}_{\max}=T\cdot\mathrm{mean}(\Delta t),\quad
+\tau=\tau^{\mathrm{phys}}/\mathrm{median}(\Delta t).
+\]
+
+Nyquist floor \(\tau_{\min}=2\) steps; \(\tau_{\max}\) spans the trajectory
+(mean/median stretches irregular sampling).
+
+```python
+from pararnn import ParaCfC, ParaRNN
+
+cell = ParaCfC(d_in=18, d_h=64)  # timescale_init="auto"
+# After the first batch (Δt last channel):
+cell.configure_timescales(x=batch_x)  # infers T from x.shape[-2]
+m = ParaRNN(cell)
+```
+
+Helpers: `tau_to_time_bias`, `log_uniform_time_bias`, `infer_tau_range_from_dt`
+in `pararnn.cells`.
 
 ## Jacobian class
 
@@ -133,6 +185,8 @@ App. A guess \(h_t^{(0)}=f(0,x_t)\).
 ## Reproduce (sequential)
 
 ```python
+import math
+
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -141,7 +195,9 @@ feat_size, d_h = 8, 16
 W_x = nn.Linear(feat_size, 2 * d_h)
 W_b = nn.Linear(feat_size, d_h)
 nn.init.zeros_(W_b.weight)
-nn.init.constant_(W_b.bias, -3.0)
+# Log-uniform spectrum (library default); scalar -3 is timescale_init="scalar".
+tau = torch.exp(torch.linspace(math.log(1.001), math.log(1000.0), d_h))
+W_b.bias.data.copy_(-torch.log(tau - 1.0))
 u = torch.randn(d_h) * 0.1  # (d_h,)
 u = u.clamp(-0.5, 0.5)
 

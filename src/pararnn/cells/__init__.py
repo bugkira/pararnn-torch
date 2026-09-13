@@ -1,4 +1,9 @@
-from pararnn.cells.para_cfc import ParaCfC
+from pararnn.cells.para_cfc import (
+    ParaCfC,
+    infer_tau_range_from_dt,
+    log_uniform_time_bias,
+    tau_to_time_bias,
+)
 from pararnn.cells.para_gru import ParaGRU
 from pararnn.cells.para_hopfield import ParaHopfield
 from pararnn.cells.para_lstm import ParaLSTM
@@ -21,4 +26,7 @@ __all__ = [
     "ParaTitans",
     "RNNCell",
     "check_cell",
+    "infer_tau_range_from_dt",
+    "log_uniform_time_bias",
+    "tau_to_time_bias",
 ]
