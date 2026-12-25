@@ -47,6 +47,7 @@ def _picard_stream3_kernel(
     W: tl.constexpr, C: tl.constexpr, PASSES: tl.constexpr, TILE: tl.constexpr,
     Clipped=None, clip=None, batch=None,
 ):
+    """Sequential over T/M. Not the parallel solver."""
     b = _batch_row()
     if batch is not None:
         if b >= batch:
@@ -124,8 +125,16 @@ def _prepare_h0_3(h0, batch, d_h, template):
     return h0_buf
 
 
-def stream_picard3(wx, r, h0, n_picard, out, fused_passes, window=None, *, clip=None, tile=32):
+def stream_picard3(wx, r, h0, n_picard, out, fused_passes, window=None, *, clip=None, tile=32, mode="parallel"):
     """Return tile-input boundaries ``[B,M,3,H]`` for the canonical Picard start."""
+    if mode not in ("parallel", "seq_fast"):
+        raise ValueError('mode must be "parallel" or "seq_fast"')
+    if mode == "parallel":
+        from pararnn.kernels.picard_stream3_par import stream_picard3_par
+
+        return stream_picard3_par(
+            wx, r, h0, n_picard, out, fused_passes, window, clip=clip, tile=tile,
+        )
     b, t, gates = wx.shape
     d = gates // 4
     m = (t + tile - 1) // tile

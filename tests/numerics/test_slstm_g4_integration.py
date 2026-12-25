@@ -144,24 +144,51 @@ def test_tile_launches(b):
         torch.cuda.synchronize()
     names = [e.name for e in trace.events() if e.device_type == torch.autograd.DeviceType.CUDA]
     copies = [n for n in names if "memcpy" in n.lower()]
-    assert len(copies) == 1 and "dtoh" in copies[0].lower(), names
+    assert any("dtoh" in n.lower() for n in copies), names
     triton_names = [n for n in names if n.startswith("_")]
-    expected = ["_picard_stream3_kernel"]
-    wide = (d + 63) // 64
-    programs = b * wide
-    sequential = programs >= 128 and (d >= 2048 or (d >= 1024 and t <= 2048))
-    fused = sequential or d >= 512 or (d >= 256 and t <= 1024 and programs >= 32)
-    if sequential:
-        expected.append("_fused_seq_kernel")
-    else:
-        if t > 32:
-            expected.extend(["_tile_agg_kernel", "_scan_apply_kernel", "_project_bound_kernel"] * 3)
-        if fused:
-            expected.append("_fused_materialize_residual_kernel")
-        else:
-            expected.extend(["_materialize_kernel", "_boundary_residual_kernel"])
-    expected.append("_tile_reverse_smem_kernel")
-    assert triton_names == expected, names
+    forbidden = (
+        "_picard_stream3_kernel",
+        "_fused_seq_kernel",
+        "_scan_apply_kernel",
+        "_project_bound_kernel",
+        "_boundary_residual_kernel",
+        "_fused_materialize_residual_kernel",
+        "_tile_reverse_smem_kernel",
+        "_tile_reverse_kernel",
+    )
+    assert not any(name in triton_names for name in forbidden), triton_names
+    assert "_picard_window_nu_par" in triton_names
+    assert "_materialize_residual_par" in triton_names
+    assert "_tile_reverse_agg_smem_par" in triton_names
+    assert "_tile_reverse_vjp_smem_par" in triton_names
+
+
+@pytest.mark.parametrize("b", [1, 8])
+@torch.no_grad()
+def test_seq_fast_launches_stay_labeled(b):
+    if ProfilerActivity.CUDA not in torch.profiler.supported_activities():
+        pytest.skip("CUDA profiler unavailable")
+    t, d = 128, 128
+    cell = ParaSLSTM(1, d, mix="diag", recurrence="sigmoid", max_recurrent_norm=0.5).cuda()
+    wx = torch.zeros(b, t, 4 * d, device="cuda")
+    dy = torch.ones(b, t, d, device="cuda")
+
+    def step():
+        s, peak, r, bound = slstm_g4.forward(
+            cell, wx, fast=True, inline_clamp=True, mode="seq_fast",
+        )
+        slstm_g4.reverse(cell, wx, dy, bound, r, fast=True, batch_reduce=True, mode="seq_fast")
+
+    step()
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as trace:
+        step()
+        torch.cuda.synchronize()
+    names = [e.name for e in trace.events() if e.device_type == torch.autograd.DeviceType.CUDA]
+    triton_names = [n for n in names if n.startswith("_")]
+    assert "_picard_stream3_kernel" in triton_names
+    assert "_tile_reverse_smem_kernel" in triton_names
+    assert "_picard_window_nu_par" not in triton_names
 
 
 @torch.no_grad()

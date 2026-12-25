@@ -25,13 +25,19 @@ def _check_cell(cell, wx, h0):
             raise ValueError("Expected FP32 tensors on the same GPU")
 
 
-def _picard(cell, wx, h0, *, inline_clamp=False):
+def _check_mode(mode):
+    if mode not in ("parallel", "seq_fast"):
+        raise ValueError('mode must be "parallel" or "seq_fast"')
+
+
+def _picard(cell, wx, h0, *, inline_clamp=False, mode="parallel"):
     _check_cell(cell, wx, h0)
+    _check_mode(mode)
     if inline_clamp and cell.max_recurrent_norm is not None:
         return stream_picard3(wx, cell.R, h0, n_picard=3, out=None, fused_passes=4,
-                              clip=float(cell.max_recurrent_norm))
+                              clip=float(cell.max_recurrent_norm), mode=mode)
     r = cell.clipped_r()
-    return stream_picard3(wx, r, h0, n_picard=3, out=None, fused_passes=4), r
+    return stream_picard3(wx, r, h0, n_picard=3, out=None, fused_passes=4, mode=mode), r
 
 
 _cache = {}
@@ -61,16 +67,16 @@ def _reject_config(config):
         raise ValueError("G4 three-slot solver does not accept config on this branch")
 
 
-def _original(bound, wx, r, h0, eps, fast, residual_workspace):
+def _original(bound, wx, r, h0, eps, fast, residual_workspace, mode="parallel"):
     del fast
     return tile_newton_solve(
-        bound, wx, r, h0, eps=eps, residual_workspace=residual_workspace,
+        bound, wx, r, h0, eps=eps, residual_workspace=residual_workspace, mode=mode,
     )
 
 
-def _newton(cell, wx, bound, r, h0, fast, *, residual_workspace=None, config=None):
+def _newton(cell, wx, bound, r, h0, fast, *, residual_workspace=None, config=None, mode="parallel"):
     _reject_config(config)
-    return _original(bound, wx, r, h0, cell.eps, fast, residual_workspace)
+    return _original(bound, wx, r, h0, cell.eps, fast, residual_workspace, mode=mode)
 
 
 @torch.no_grad()
@@ -85,7 +91,7 @@ def _select(cell, wx, guess, r, h0, residual_workspace):
 
 def _solve(config, guess, wx, r, h0, eps, workspace):
     _reject_config(config)
-    return _original(guess, wx, r, h0, eps, True, workspace)
+    return _original(guess, wx, r, h0, eps, True, workspace, mode="parallel")
 
 
 def _measure(run):
@@ -101,9 +107,11 @@ def _measure(run):
 
 
 @torch.no_grad()
-def forward(cell, wx, h0=None, *, fast=False, inline_clamp=False, residual_workspace=None, config=None):
+def forward(cell, wx, h0=None, *, fast=False, inline_clamp=False, residual_workspace=None, config=None, mode="parallel"):
     """Return hidden [B,T,D], a device residual to check, clipped R, and tile boundaries.
 
+    ``mode="parallel"`` is the default public solver. ``mode="seq_fast"`` keeps
+    the labeled sequential kernels and must not be reported as an ``O(log T)`` scan.
     With inline_clamp=True the Picard kernel also produces the clipped weights.
     Picard writes only tile-input boundaries. Newton updates those boundaries,
     then projects c̄ and h into [-1, 1] and ν into the reachable box.
@@ -111,18 +119,22 @@ def forward(cell, wx, h0=None, *, fast=False, inline_clamp=False, residual_works
     The public G4 path is the three-slot FP32 tile-exact solver. `config` is rejected on this branch.
     """
     _reject_config(config)
-    bound, r = _picard(cell, wx, h0, inline_clamp=inline_clamp)
-    hidden, residual, bound = _newton(cell, wx, bound, r, h0, fast, residual_workspace=residual_workspace)
+    _check_mode(mode)
+    bound, r = _picard(cell, wx, h0, inline_clamp=inline_clamp, mode=mode)
+    hidden, residual, bound = _newton(
+        cell, wx, bound, r, h0, fast, residual_workspace=residual_workspace, mode=mode,
+    )
     return hidden, residual, r, bound
 
 
 @torch.no_grad()
-def reverse(cell, wx, dy, bound, r, h0=None, *, fast=False, batch_reduce=False):
+def reverse(cell, wx, dy, bound, r, h0=None, *, fast=False, batch_reduce=False, mode="parallel"):
     """Return dWX, masked dR, db and dh0 from tile-input boundaries.
 
-    Reverse recomputes each 32-step tile in shared memory. ``fast`` and
-    ``batch_reduce`` stay in the signature for existing callers; the checkpoint
-    kernel reduces dR and db in FP32 after the launch.
+    ``mode="parallel"`` scans tile adjoints. ``mode="seq_fast"`` walks tiles
+    sequentially. ``fast`` and ``batch_reduce`` stay in the signature for
+    existing callers; the checkpoint kernel reduces dR and db in FP32 after the launch.
     """
     del fast, batch_reduce
-    return _tile_reverse(cell, wx, dy, bound, r, h0)
+    _check_mode(mode)
+    return _tile_reverse(cell, wx, dy, bound, r, h0, mode=mode)
