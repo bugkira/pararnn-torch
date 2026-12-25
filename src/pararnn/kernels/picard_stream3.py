@@ -43,8 +43,8 @@ def _window3(xi, xf, xz, xo, c0, nu0, row, prev):
 
 @triton.jit(do_not_specialize=["batch"], do_not_specialize_on_alignment=["batch"])
 def _picard_stream3_kernel(
-    WX, R, H0, Hidden, Out, T, D: tl.constexpr, FINAL: tl.constexpr,
-    W: tl.constexpr, C: tl.constexpr, PASSES: tl.constexpr,
+    WX, R, H0, Hidden, Out, Bound, T, M, D: tl.constexpr, FINAL: tl.constexpr,
+    W: tl.constexpr, C: tl.constexpr, PASSES: tl.constexpr, TILE: tl.constexpr,
     Clipped=None, clip=None, batch=None,
 ):
     b = _batch_row()
@@ -67,6 +67,12 @@ def _picard_stream3_kernel(
     boundaries = ()
     for k in tl.static_range(PASSES):
         boundaries += ((c0, nu0, h0),)
+    if FINAL:
+        init0 = (b * M * 3) * D + d + row * 0
+        first = row == 0
+        tl.store(Bound + init0, c0, first & (d < D))
+        tl.store(Bound + init0 + D, nu0, first & (d < D))
+        tl.store(Bound + init0 + 2 * D, h0, first & (d < D))
     if Hidden is not None or PASSES > 1:
         ri, rf, rz, ro = _load_r4(R, Clipped, clip, d, b == 0, D)
     for start in tl.range(0, T, W, num_stages=1):
@@ -93,11 +99,14 @@ def _picard_stream3_kernel(
             updated += ((tl.gather(c, last, axis=0), tl.gather(nu, last, axis=0),
                          tl.gather(h, last, axis=0)),)
         boundaries = updated
-        out = (b * T + t) * (3 * D) + d
         if FINAL:
-            tl.store(Out + out, c, mask)
-            tl.store(Out + out + D, nu, mask)
-            tl.store(Out + out + 2 * D, h, mask)
+            end = start + W
+            tile_m = end // TILE
+            take = (row == W - 1) & ((end % TILE) == 0) & (end <= T) & (tile_m < M) & (d < D)
+            dst = ((b * M + tile_m) * 3) * D + d + row * 0
+            tl.store(Bound + dst, c, take)
+            tl.store(Bound + dst + D, nu, take)
+            tl.store(Bound + dst + 2 * D, h, take)
         else:
             tl.store(Out + (b * T + t) * D + d, h, mask)
 
@@ -115,10 +124,11 @@ def _prepare_h0_3(h0, batch, d_h, template):
     return h0_buf
 
 
-def stream_picard3(wx, r, h0, n_picard, out, fused_passes, window=None, *, clip=None):
-    """Return the canonical Picard trajectory ``[B,T,3,H]``."""
+def stream_picard3(wx, r, h0, n_picard, out, fused_passes, window=None, *, clip=None, tile=32):
+    """Return tile-input boundaries ``[B,M,3,H]`` for the canonical Picard start."""
     b, t, gates = wx.shape
     d = gates // 4
+    m = (t + tile - 1) // tile
     if fused_passes != 1 and not (fused_passes == 4 and n_picard == 3):
         raise ValueError("Use fused_passes=1, or fused_passes=4 with n_picard=3")
     if wx.dtype != torch.float32:
@@ -133,9 +143,9 @@ def stream_picard3(wx, r, h0, n_picard, out, fused_passes, window=None, *, clip=
     wx, r = wx.contiguous(), r.contiguous()
     clipped = None if clip is None else torch.empty_like(r)
     if out is None:
-        out = wx.new_empty(b, t, SLSTM3_SLOTS, d)
-    elif out.shape != (b, t, SLSTM3_SLOTS, d) or out.dtype != torch.float32:
-        raise ValueError(f"out shape {tuple(out.shape)} != {(b, t, SLSTM3_SLOTS, d)}")
+        out = wx.new_empty(b, m, SLSTM3_SLOTS, d)
+    elif out.shape != (b, m, SLSTM3_SLOTS, d) or out.dtype != torch.float32:
+        raise ValueError(f"out shape {tuple(out.shape)} != {(b, m, SLSTM3_SLOTS, d)}")
     if not out.is_contiguous():
         raise ValueError("Expected contiguous Picard output")
     h0 = _prepare_h0_3(h0, b, d, wx)
@@ -147,13 +157,15 @@ def stream_picard3(wx, r, h0, n_picard, out, fused_passes, window=None, *, clip=
         window = 16 if lanes <= 2048 else 8 if lanes <= 8192 else 4 if lanes <= 32768 else 2
     if window not in (2, 4, 8, 16, 32):
         raise ValueError("Expected a power-of-two Picard window in [2, 32]")
+    if tile % window:
+        raise ValueError("Picard window must divide the tile length")
     channels = 32 // window
     with torch.cuda.device(wx.device):
         for p in range(launches):
             final = p == launches - 1
             dst = out if final else scratch[p % 2]
             kernel = _picard_stream3_kernel[_batch_grid(triton.cdiv(d, channels), b)](
-                wx, r, h0, hidden, dst, t, d, final, window, channels, fused_passes,
+                wx, r, h0, hidden, dst, out, t, m, d, final, window, channels, fused_passes, tile,
                 clipped, clip, batch=b, num_warps=1, num_stages=1,
             )
             if kernel.n_spills:

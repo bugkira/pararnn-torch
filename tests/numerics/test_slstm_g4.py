@@ -3,7 +3,7 @@ import torch
 
 from pararnn import ParaSLSTM
 from pararnn.kernels import slstm_g4
-from pararnn.kernels.slstm_canon_seq import empty_state, residual_amax, sequential
+from pararnn.kernels.slstm_canon_seq import empty_state, sequential
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA only")
@@ -30,12 +30,11 @@ def test_projected_g4(b, d, clip, t):
     r = cell.clipped_r()
     ref = sequential(wx, r, h0)
     for fast in (False, True):
-        states, peak, clipped = slstm_g4.forward(cell, wx, h0, fast=fast)
-        assert states.shape == (b, t, 3, d)
+        hidden, peak, clipped, bound = slstm_g4.forward(cell, wx, h0, fast=fast)
+        assert hidden.shape == (b, t, d)
+        assert bound.shape == (b, (t + 31) // 32, 3, d)
         torch.testing.assert_close(clipped, r, rtol=0, atol=0)
-        torch.testing.assert_close(states[:, :, 2], ref[:, :, 2], atol=2e-5, rtol=2e-5)
-        separate = residual_amax(states, wx, r, h0)
-        torch.testing.assert_close(peak, separate, atol=1e-6, rtol=1e-4)
+        torch.testing.assert_close(hidden, ref[:, :, 2], atol=2e-5, rtol=2e-5)
         assert float(peak) < 1e-4
 
 
@@ -56,8 +55,8 @@ def test_projected_g4_reverse(b, t, d, clip):
     if clip is not None:
         gR = gR * (cell.R.abs() <= clip)
     for fast in (False, True):
-        states, _, clipped = slstm_g4.forward(cell, wx, h0, fast=fast)
-        gates, weight, bias, initial = slstm_g4.reverse(cell, wx, dy, states, clipped, h0, fast=fast)
+        _, _, clipped, bound = slstm_g4.forward(cell, wx, h0, fast=fast)
+        gates, weight, bias, initial = slstm_g4.reverse(cell, wx, dy, bound, clipped, h0, fast=fast)
         torch.testing.assert_close(gates, gwx, atol=2e-5, rtol=2e-5)
         torch.testing.assert_close(weight, gR, atol=2e-5, rtol=2e-5)
         torch.testing.assert_close(bias, gates.sum((0, 1)), atol=2e-5, rtol=2e-5)

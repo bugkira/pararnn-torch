@@ -260,10 +260,59 @@ def _materialize_kernel(
             tl.load(WX + wx + 3 * D, mask, 0.0),
             ri, rf, rz, ro,
         )
-        dst = ((b * T + t) * 3) * D + d
-        tl.store(Out + dst, c, mask)
-        tl.store(Out + dst + D, nu, mask)
-        tl.store(Out + dst + 2 * D, h, mask)
+        tl.store(Out + (b * T + t) * D + d, h, mask)
+
+
+@triton.jit(do_not_specialize=["batch"], do_not_specialize_on_alignment=["batch"])
+def _boundary_residual_kernel(
+    Bound, WX, R, H0, Peak, T, M, D: tl.constexpr, TILE: tl.constexpr, BLOCK_D: tl.constexpr,
+    n_dtiles, batch=None,
+):
+    """Pointwise residual by unrolling tiles from boundaries, without a stored trajectory."""
+    b = _batch_row()
+    if batch is not None:
+        if b >= batch:
+            return
+    d_tile = tl.program_id(0)
+    d = d_tile * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = d < D
+    if H0 is None:
+        prev_c = tl.zeros((BLOCK_D,), tl.float32)
+        prev_n = tl.full((BLOCK_D,), _NEG_INF, tl.float32)
+        prev_h = tl.zeros((BLOCK_D,), tl.float32)
+    else:
+        src = b * 3 * D + d
+        prev_c = tl.load(H0 + src, mask, 0.0)
+        prev_n = tl.load(H0 + src + D, mask, _NEG_INF)
+        prev_h = tl.load(H0 + src + 2 * D, mask, 0.0)
+    ri = tl.load(R + d, mask, 0.0)
+    rf = tl.load(R + D + d, mask, 0.0)
+    rz = tl.load(R + 2 * D + d, mask, 0.0)
+    ro = tl.load(R + 3 * D + d, mask, 0.0)
+    peak = tl.zeros((BLOCK_D,), tl.float32)
+    hit_nan = tl.zeros((BLOCK_D,), tl.int1)
+    for m in tl.range(0, M, num_stages=1):
+        src = ((b * M + m) * 3) * D + d
+        c = tl.load(Bound + src, mask, 0.0)
+        nu = tl.load(Bound + src + D, mask, _NEG_INF)
+        h = tl.load(Bound + src + 2 * D, mask, 0.0)
+        t0 = m * TILE
+        t1 = tl.minimum(T, t0 + TILE)
+        for t in tl.range(t0, t1, num_stages=1):
+            wx = ((b * T + t) * 4) * D + d
+            zi = tl.load(WX + wx, mask, 0.0)
+            zf = tl.load(WX + wx + D, mask, 0.0)
+            zz = tl.load(WX + wx + 2 * D, mask, 0.0)
+            zo = tl.load(WX + wx + 3 * D, mask, 0.0)
+            c, nu, h = fwd_step3(c, nu, h, zi, zf, zz, zo, ri, rf, rz, ro)
+            rc, rn, rh = fwd_step3(prev_c, prev_n, prev_h, zi, zf, zz, zo, ri, rf, rz, ro)
+            err = tl.maximum(tl.abs(rc - c), tl.maximum(tl.abs(rn - nu), tl.abs(rh - h)))
+            hit_nan = hit_nan | (mask & (err != err))
+            peak = tl.maximum(peak, tl.where(mask & (err == err), err, 0.0))
+            prev_c, prev_n, prev_h = c, nu, h
+    stored = tl.max(peak, 0)
+    stored = tl.where(tl.max(hit_nan.to(tl.int32), 0) != 0, float("nan"), stored)
+    tl.store(Peak + b * n_dtiles + d_tile, stored)
 
 
 @triton.jit(do_not_specialize=["batch"], do_not_specialize_on_alignment=["batch"])
@@ -366,10 +415,7 @@ def _fused_materialize_residual_kernel(
             zo = tl.load(WX + wx + 3 * D, mask, 0.0)
             c, nu, h = fwd_step3(c, nu, h, zi, zf, zz, zo, ri, rf, rz, ro)
             rc, rn, rh = fwd_step3(prev_c, prev_n, prev_h, zi, zf, zz, zo, ri, rf, rz, ro)
-            dst = ((b * T + t) * 3) * D + d
-            tl.store(Out + dst, c, mask)
-            tl.store(Out + dst + D, nu, mask)
-            tl.store(Out + dst + 2 * D, h, mask)
+            tl.store(Out + (b * T + t) * D + d, h, mask)
             err = tl.maximum(tl.abs(rc - c), tl.maximum(tl.abs(rn - nu), tl.abs(rh - h)))
             hit_nan = hit_nan | (mask & (err != err))
             peak = tl.maximum(peak, tl.where(mask & (err == err), err, 0.0))
@@ -381,10 +427,10 @@ def _fused_materialize_residual_kernel(
 
 @triton.jit(do_not_specialize=["batch", "T", "M"], do_not_specialize_on_alignment=["batch"])
 def _fused_seq_kernel(
-    Guess, WX, R, H0, Bound, Prefix, Out, Peak, T, M, steps, D: tl.constexpr, TILE: tl.constexpr,
+    WX, R, H0, Bound, Prefix, Out, Peak, T, M, steps, D: tl.constexpr, TILE: tl.constexpr,
     BLOCK_D: tl.constexpr, omega, n_dtiles, batch=None,
 ):
-    """One channel tile: gather, Newton steps with a register scan, materialize, residual."""
+    """One channel tile: Newton steps from tile boundaries, then materialize h."""
     b = _batch_row()
     if batch is not None:
         if b >= batch:
@@ -401,17 +447,6 @@ def _fused_seq_kernel(
         prev_c = tl.load(H0 + src, mask, 0.0)
         prev_n = tl.load(H0 + src + D, mask, _NEG_INF)
         prev_h = tl.load(H0 + src + 2 * D, mask, 0.0)
-    out0 = (b * M * 3) * D + d
-    tl.store(Bound + out0, prev_c, mask)
-    tl.store(Bound + out0 + D, prev_n, mask)
-    tl.store(Bound + out0 + 2 * D, prev_h, mask)
-    for m in tl.range(1, M, num_stages=1):
-        t = m * TILE - 1
-        src = ((b * T + t) * 3) * D + d
-        dst = ((b * M + m) * 3) * D + d
-        tl.store(Bound + dst, tl.load(Guess + src, mask, 0.0), mask)
-        tl.store(Bound + dst + D, tl.load(Guess + src + D, mask, _NEG_INF), mask)
-        tl.store(Bound + dst + 2 * D, tl.load(Guess + src + 2 * D, mask, 0.0), mask)
     ri = tl.load(R + d, mask, 0.0)
     rf = tl.load(R + D + d, mask, 0.0)
     rz = tl.load(R + 2 * D + d, mask, 0.0)
@@ -569,10 +604,7 @@ def _fused_seq_kernel(
             zo = tl.load(WX + wx + 3 * D, mask, 0.0)
             c, nu, h = fwd_step3(c, nu, h, zi, zf, zz, zo, ri, rf, rz, ro)
             rc, rn, rh = fwd_step3(prev_c, prev_n, prev_h, zi, zf, zz, zo, ri, rf, rz, ro)
-            dst = ((b * T + t) * 3) * D + d
-            tl.store(Out + dst, c, mask)
-            tl.store(Out + dst + D, nu, mask)
-            tl.store(Out + dst + 2 * D, h, mask)
+            tl.store(Out + (b * T + t) * D + d, h, mask)
             err = tl.maximum(tl.abs(rc - c), tl.maximum(tl.abs(rn - nu), tl.abs(rh - h)))
             hit_nan = hit_nan | (mask & (err != err))
             peak = tl.maximum(peak, tl.where(mask & (err == err), err, 0.0))
@@ -596,47 +628,43 @@ def _launch_plan(batch, hidden, time):
     return 64, 2, sequential, fused
 
 
-def tile_newton_solve(guess, wx, r, h0, *, eps=None, steps=3, omega=1.0, residual_workspace=None, tile=TILE, return_bound=False):
-    """Run tile-exact Newton from a Picard trajectory and materialize states."""
+def tile_newton_solve(bound, wx, r, h0, *, eps=None, steps=3, omega=1.0, residual_workspace=None, tile=TILE):
+    """Run tile-exact Newton on tile boundaries and materialize hidden states."""
     del eps
-    b, t, slots, d = guess.shape
-    if slots != SLSTM3_SLOTS or not t or wx.shape != (b, t, 4 * d) or r.shape != (4, d):
-        raise ValueError("Expected nonempty three-slot diagonal sLSTM inputs")
+    b, m, slots, d = bound.shape
+    t = wx.shape[1]
+    if slots != SLSTM3_SLOTS or m != n_tiles(t, tile) or not t or wx.shape != (b, t, 4 * d) or r.shape != (4, d):
+        raise ValueError("Expected tile boundaries [B,M,3,D] and nonempty diagonal sLSTM inputs")
     if h0 is not None and h0.shape != (b, SLSTM3_SLOTS, d):
         raise ValueError("Expected h0 of shape (B,3,H)")
-    for x in (guess, wx, r, h0):
-        if x is not None and (not x.is_cuda or x.device != guess.device or x.dtype != torch.float32):
+    for x in (bound, wx, r, h0):
+        if x is not None and (not x.is_cuda or x.device != bound.device or x.dtype != torch.float32):
             raise ValueError("Three-slot Newton requires FP32 tensors on one CUDA device")
     if residual_workspace is not None and not isinstance(residual_workspace, ResidualWorkspace):
         raise TypeError("Expected a ResidualWorkspace")
-    guess, wx, r = guess.contiguous(), wx.contiguous(), r.contiguous()
+    if residual_workspace is not None:
+        residual_workspace._for(wx)
+    bound, wx, r = bound.contiguous(), wx.contiguous(), r.contiguous()
     h0_ptr = None if h0 is None else h0.contiguous()
-    m = n_tiles(t, tile)
     n_free = m - 1
     block, warps, sequential, fused = _launch_plan(b, d, t)
     d_tiles = triton.cdiv(d, block)
-    out = guess.new_empty(guess.shape)
-    bound = guess.new_empty(b, m, SLSTM3_SLOTS, d)
-    peaks = guess.new_empty(b, d_tiles)
+    hidden = wx.new_empty(b, t, d)
+    peaks = wx.new_empty(b, d_tiles)
     launch = dict(num_warps=warps, num_stages=1)
-    with torch.cuda.device(guess.device):
+    with torch.cuda.device(bound.device):
         if sequential:
-            prefix = guess.new_empty(b, max(n_free, 1), SLSTM3_SLOTS, d)
+            prefix = wx.new_empty(b, max(n_free, 1), SLSTM3_SLOTS, d)
             _fused_seq_kernel[_batch_grid(d_tiles, b)](
-                guess, wx, r, h0_ptr, bound, prefix, out, peaks, t, m, steps, d,
+                wx, r, h0_ptr, bound, prefix, hidden, peaks, t, m, steps, d,
                 TILE=tile, BLOCK_D=block, omega=float(omega), n_dtiles=d_tiles, batch=b, **launch,
             )
             peak = peaks.amax()
         else:
-            tile_peaks = guess.new_empty(b, m, d_tiles)
             jac = resid = None
             if n_free:
-                jac = guess.new_empty(b, n_free, 9, d)
-                resid = guess.new_empty(b, n_free, SLSTM3_SLOTS, d)
-            _gather_kernel[_batch_grid(m * d_tiles, b)](
-                guess, h0_ptr, bound, t, m, d, TILE=tile, BLOCK_D=block, batch=b, **launch,
-            )
-            if n_free:
+                jac = wx.new_empty(b, n_free, 9, d)
+                resid = wx.new_empty(b, n_free, SLSTM3_SLOTS, d)
                 for _ in range(steps):
                     _tile_agg_kernel[_batch_grid(n_free * d_tiles, b)](
                         bound, wx, r, jac, resid, t, m, d, TILE=tile, BLOCK_D=block, batch=b, **launch,
@@ -649,19 +677,17 @@ def tile_newton_solve(guess, wx, r, h0, *, eps=None, steps=3, omega=1.0, residua
                     )
             if fused:
                 _fused_materialize_residual_kernel[_batch_grid(d_tiles, b)](
-                    bound, wx, r, h0_ptr, out, peaks, t, m, d, TILE=tile, BLOCK_D=block,
+                    bound, wx, r, h0_ptr, hidden, peaks, t, m, d, TILE=tile, BLOCK_D=block,
                     n_dtiles=d_tiles, batch=b, **launch,
                 )
                 peak = peaks.amax()
             else:
                 _materialize_kernel[_batch_grid(m * d_tiles, b)](
-                    bound, wx, r, out, t, m, d, TILE=tile, BLOCK_D=block, batch=b, **launch,
+                    bound, wx, r, hidden, t, m, d, TILE=tile, BLOCK_D=block, batch=b, **launch,
                 )
-                _residual_kernel[_batch_grid(m * d_tiles, b)](
-                    out, wx, r, h0_ptr, tile_peaks, t, m, d, TILE=tile, BLOCK_D=block,
+                _boundary_residual_kernel[_batch_grid(d_tiles, b)](
+                    bound, wx, r, h0_ptr, peaks, t, m, d, TILE=tile, BLOCK_D=block,
                     n_dtiles=d_tiles, batch=b, **launch,
                 )
-                peak = tile_peaks.amax()
-    if return_bound:
-        return out, peak, bound
-    return out, peak
+                peak = peaks.amax()
+    return hidden, peak, bound
