@@ -51,6 +51,14 @@ SLSTM_STABILIZER = 2
 SLSTM_HIDDEN = 3
 SLSTM_SLOTS = 4
 
+# Canonical no-floor coordinates for the G4 solver: (c̄, ν, h).
+# ν = log n + m, c̄ = c / n. Empty prefix uses ν = SLSTM3_NEG_INF.
+SLSTM3_CELL = 0
+SLSTM3_NU = 1
+SLSTM3_HIDDEN = 2
+SLSTM3_SLOTS = 3
+SLSTM3_NEG_INF = -1.0e30
+
 
 def slstm_pack_heads(state: torch.Tensor, n_heads: int, d_head: int) -> torch.Tensor:
     """``(..., 4, n_heads * d_head)`` → ``(..., n_heads, 4 * d_head)``.

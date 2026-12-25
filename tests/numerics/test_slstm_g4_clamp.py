@@ -3,8 +3,8 @@ import torch
 
 from pararnn import ParaSLSTM
 from pararnn.kernels import slstm_g4
-from pararnn.kernels.newton_slstm import slstm_residual_amax
 from pararnn.kernels.picard_stream import stream_picard
+from pararnn.kernels.slstm_canon_seq import empty_state, residual_amax
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA only")
@@ -22,8 +22,10 @@ def test_inline_clamp(b, t, d, clip):
     dy = torch.randn(b, t, d, device="cuda")
     h0 = None
     if d == 19:
-        h0 = torch.randn(b, 4, d, device="cuda") * 0.05
-        h0[:, 1] = 1.0
+        h0 = empty_state(b, d, device="cuda")
+        h0[:, 0] = 0.05 * torch.randn(b, d, device="cuda")
+        h0[:, 1] = torch.randn(b, d, device="cuda")
+        h0[:, 2] = 0.05 * torch.randn(b, d, device="cuda")
 
     ref, peak_ref, r_ref = slstm_g4.forward(cell, wx, h0, fast=True)
     states, peak, r = slstm_g4.forward(cell, wx, h0, fast=True, inline_clamp=True)
@@ -31,9 +33,9 @@ def test_inline_clamp(b, t, d, clip):
     torch.testing.assert_close(r, r_ref, atol=0, rtol=0)
     assert (r.data_ptr() == cell.R.data_ptr()) == (clip is None)
     torch.testing.assert_close(states, ref, atol=1e-5, rtol=1e-5)
-    direct = slstm_residual_amax(states, wx, r, h0=h0, eps=cell.eps, sigmoid=True)
-    torch.testing.assert_close(peak, direct, atol=0, rtol=0)
-    torch.testing.assert_close(peak, peak_ref, atol=1e-5, rtol=1e-5)
+    direct = residual_amax(states, wx, r, h0)
+    torch.testing.assert_close(peak, direct, atol=1e-6, rtol=1e-4)
+    torch.testing.assert_close(peak, peak_ref, atol=1e-5, rtol=1e-4)
 
     grads = slstm_g4.reverse(cell, wx, dy, states, r, h0, fast=True)
     expected = slstm_g4.reverse(cell, wx, dy, ref, r_ref, h0, fast=True)

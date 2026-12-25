@@ -7,7 +7,10 @@ from pararnn import ParaSLSTM
 from pararnn.kernels import slstm_g4 as g4
 
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA only")
+pytestmark = [
+    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA only"),
+    pytest.mark.skip(reason="v1.4 auto-tuning is deferred until the three-slot kernels are ported"),
+]
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])

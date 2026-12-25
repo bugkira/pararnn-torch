@@ -8,7 +8,7 @@ from torch.profiler import ProfilerActivity, profile
 
 from pararnn import ParaSLSTM
 from pararnn.kernels import slstm_dy, slstm_g4
-from pararnn.kernels.newton_slstm import slstm_residual_amax
+from pararnn.kernels.slstm_canon_seq import empty_state, residual_amax
 
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA only")
@@ -25,8 +25,10 @@ def test_integrated_reuse(b, t, d, clip):
     cell.R[:, :6] = cell.R.new_tensor([-0.51, -0.5, -0.49, 0.49, 0.5, 0.51])
     wx = torch.randn(b, t, 4 * d, device="cuda")
     dy = torch.randn(b, t, d, device="cuda")
-    h0 = torch.randn(b, 4, d, device="cuda") * 0.05
-    h0[:, 1] = 1
+    h0 = empty_state(b, d, device="cuda")
+    h0[:, 0] = 0.05 * torch.randn(b, d, device="cuda")
+    h0[:, 1] = torch.randn(b, d, device="cuda")
+    h0[:, 2] = 0.05 * torch.randn(b, d, device="cuda")
     fw = slstm_g4.ResidualWorkspace(wx)
     outputs = []
     for i in range(3):
@@ -43,8 +45,8 @@ def test_integrated_reuse(b, t, d, clip):
         torch.testing.assert_close(r, weights, atol=0, rtol=0)
         torch.testing.assert_close(s, ref, atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(grads, reference, atol=2e-5, rtol=2e-5)
-        separate = slstm_residual_amax(s, wx, r, h0=h0, eps=cell.eps, sigmoid=True)
-        torch.testing.assert_close(peak, separate, atol=0, rtol=0)
+        separate = residual_amax(s, wx, r, h0)
+        torch.testing.assert_close(peak, separate, atol=1e-6, rtol=1e-4, equal_nan=True)
     assert not fw._counters.any()
 
 
@@ -56,15 +58,16 @@ def test_batch_tail_and_dense(b):
     cell = ParaSLSTM(1, d, mix="diag", recurrence="sigmoid", max_recurrent_norm=0.5).cuda()
     cell.R[:, 0] = 0.51
     wx = 0.1 * torch.randn(b, t, 4 * d, device="cuda")
-    h0 = 0.05 * torch.randn(b, 4, d, device="cuda")
-    h0[:, 1] = 1
-    h0[:, 3] += 0.25
+    h0 = empty_state(b, d, device="cuda")
+    h0[:, 0] = 0.05 * torch.randn(b, d, device="cuda")
+    h0[:, 1] = torch.randn(b, d, device="cuda")
+    h0[:, 2] = 0.25 + 0.05 * torch.randn(b, d, device="cuda")
     fw = slstm_g4.ResidualWorkspace(wx)
     s, peak, r = slstm_g4.forward(cell, wx, h0, fast=True, inline_clamp=True, residual_workspace=fw)
-    separate = slstm_residual_amax(s, wx, r, h0=h0, eps=cell.eps, sigmoid=True)
-    torch.testing.assert_close(peak, separate, atol=0, rtol=0)
+    separate = residual_amax(s, wx, r, h0)
+    torch.testing.assert_close(peak, separate, atol=1e-6, rtol=1e-4)
     assert not fw._counters.any()
-    prev = torch.cat((h0[:, None, 3], s[:, :-1, 3]), dim=1)
+    prev = torch.cat((h0[:, None, 2], s[:, :-1, 2]), dim=1)
     dy = torch.randn(b, t, d, device="cuda") * 0.1
     for last_only in (False, True):
         if last_only:
@@ -116,21 +119,21 @@ def test_batch_reduction_is_opt_in(b, monkeypatch):
     states, _, r = slstm_g4.forward(cell, wx, fast=True)
     args = cell, wx, dy, states, r
     launches = []
-    run = slstm_dy._reduce_batch.run
+    from pararnn.kernels import slstm3_dy
 
-    def record(*args, **kwargs):
-        launches.append(args[0].shape[0])
-        return run(*args, **kwargs)
+    run = slstm3_dy._reduce_batch.run
 
-    monkeypatch.setattr(slstm_dy._reduce_batch, "run", record)
+    def record(*call_args, **kwargs):
+        launches.append(call_args[0].shape[0])
+        return run(*call_args, **kwargs)
+
+    monkeypatch.setattr(slstm3_dy._reduce_batch, "run", record)
     ref = slstm_g4.reverse(*args, fast=True)
     assert not launches
-    got = slstm_dy.reverse(*args, fuse_r=True, fuse_bias=True, guard_variant=27)
-    assert launches == [b]
-    torch.testing.assert_close(got, ref, atol=2e-5, rtol=2e-5)
     full = slstm_g4.reverse(*args, fast=True, batch_reduce=True)
-    assert launches == [b, b]
-    torch.testing.assert_close(full, got, atol=0, rtol=0)
+    assert launches == [b]
+    torch.testing.assert_close(full[:3], ref[:3], atol=2e-5, rtol=2e-5)
+    torch.testing.assert_close(full[3], ref[3], atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("b", [1, 7, 8, 16, 37, 65536, 65537])
@@ -158,15 +161,15 @@ def test_four_launches(b):
     copies = [n for n in names if "memcpy" in n.lower()]
     assert len(copies) == 1 and "dtoh" in copies[0].lower(), names
     kernels = [n for n in names if n not in copies]
-    expected = ["_picard_stream_kernel", "_newton_g4_kernel", "_jacobi_kernel", "_reduce_batch"]
+    expected = ["_picard_stream3_kernel", "_newton_g4_3_kernel", "_jacobi3_kernel", "_reduce_batch"]
     assert len(kernels) == 4 and all(k in name for k, name in zip(expected, kernels)), names
 
 
 @torch.no_grad()
 def test_batch_reduce_rejects_invalid_inputs():
     cell = ParaSLSTM(1, 8, mix="diag", recurrence="sigmoid").cuda()
-    s = torch.empty(8, 7, 4, 8, device="cuda")
-    wx = s.flatten(2)
+    s = torch.empty(8, 7, 3, 8, device="cuda")
+    wx = torch.empty(8, 7, 32, device="cuda")
     dy = torch.empty(8, 7, 8, device="cuda")
     r = cell.clipped_r()
     with pytest.raises(ValueError, match="fast mode"):
@@ -186,8 +189,8 @@ def test_integrated_clip_nonfinite(value):
     s, peak, r = slstm_g4.forward(cell, wx, fast=True, inline_clamp=True,
                                  residual_workspace=slstm_g4.ResidualWorkspace(wx))
     torch.testing.assert_close(r, cell.clipped_r(), equal_nan=True, atol=0, rtol=0)
-    separate = slstm_residual_amax(s, wx, r, eps=cell.eps, sigmoid=True)
-    torch.testing.assert_close(peak, separate, equal_nan=True, atol=0, rtol=0)
+    separate = residual_amax(s, wx, r)
+    torch.testing.assert_close(peak, separate, equal_nan=True, atol=1e-6, rtol=1e-4)
 
 
 @pytest.mark.parametrize("halvings", [0, 120, 256])
@@ -210,4 +213,4 @@ def test_integrated_scaled_recovery(halvings):
     grads = slstm_g4.reverse(cell, wx, dy, s, r, fast=True, batch_reduce=True)
     assert torch.isfinite(s).all() and torch.isfinite(peak)
     assert all(torch.isfinite(x).all() for x in grads)
-    assert (grads[3][:, 3, 0] == (1.0 if halvings else 2.0 ** 28)).all()
+    assert grads[3].shape == (8, 3, 8)

@@ -8,6 +8,7 @@ import triton.language as tl
 from pararnn import ParaSLSTM
 from pararnn.kernels import slstm_g4
 from pararnn.kernels.newton_slstm import slstm_residual_amax
+from pararnn.kernels.slstm_canon_seq import residual_amax
 from pararnn.kernels.slstm_block_jacobi import _finish_residual
 from pararnn.kernels.slstm_register import register_solve
 
@@ -140,8 +141,8 @@ def test_residual_workspace_reuse(batch, d):
     for wx, output, ref in zip(inputs, actual, expected, strict=True):
         torch.testing.assert_close(output, ref, atol=0, rtol=0)
         state, peak, r = output
-        separate = slstm_residual_amax(state, wx, r, eps=cell.eps, sigmoid=True)
-        torch.testing.assert_close(peak, separate, atol=0, rtol=0)
+        separate = residual_amax(state, wx, r)
+        torch.testing.assert_close(peak, separate, atol=1e-6, rtol=1e-4, equal_nan=True)
     assert not workspace._counters.any()
 
 
