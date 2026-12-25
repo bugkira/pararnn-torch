@@ -1,4 +1,4 @@
-"""Projected sigmoid sLSTM with three Picard and three guarded Newton steps."""
+"""Projected sigmoid sLSTM with three Picard and three tile-exact Newton steps."""
 
 from statistics import median
 
@@ -6,7 +6,7 @@ import torch
 
 from pararnn.kernels.picard_stream3 import stream_picard3
 from pararnn.kernels.slstm3_dy import reverse as _reverse
-from pararnn.kernels.slstm3_jacobi import g4_newton_solve
+from pararnn.kernels.slstm3_tile import tile_newton_solve
 from pararnn.kernels.slstm_register import ResidualWorkspace as ResidualWorkspace
 from pararnn.layout import SLSTM3_SLOTS
 
@@ -62,9 +62,9 @@ def _reject_config(config):
 
 
 def _original(guess, wx, r, h0, eps, fast, residual_workspace):
-    return g4_newton_solve(
+    del fast
+    return tile_newton_solve(
         guess, wx, r, h0, eps=eps, residual_workspace=residual_workspace,
-        guard_variant=59 if fast else 27,
     )
 
 
@@ -105,8 +105,9 @@ def forward(cell, wx, h0=None, *, fast=False, inline_clamp=False, residual_works
     """Return [B,T,3,D] states, a device residual to check, and clipped R for reverse.
 
     With inline_clamp=True the Picard kernel also produces the clipped weights.
-    Pass ResidualWorkspace(wx) to finish the maximum in Newton on the workspace stream.
-    The public G4 path is the three-slot FP32 solver. `config` is rejected on this branch.
+    Newton updates only tile boundaries, then projects c̄ and h into [-1, 1]
+    and ν into the reachable box. The full trajectory is materialized afterwards.
+    The public G4 path is the three-slot FP32 tile-exact solver. `config` is rejected on this branch.
     """
     _reject_config(config)
     guess, r = _picard(cell, wx, h0, inline_clamp=inline_clamp)

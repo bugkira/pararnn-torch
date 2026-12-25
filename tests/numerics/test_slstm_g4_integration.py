@@ -138,7 +138,7 @@ def test_batch_reduction_is_opt_in(b, monkeypatch):
 
 @pytest.mark.parametrize("b", [1, 7, 8, 16, 37, 65536, 65537])
 @torch.no_grad()
-def test_four_launches(b):
+def test_tile_launches(b):
     if ProfilerActivity.CUDA not in torch.profiler.supported_activities():
         pytest.skip("CUDA profiler unavailable")
     t, d = (1, 19) if b > 65535 else (128, 128)
@@ -161,8 +161,23 @@ def test_four_launches(b):
     copies = [n for n in names if "memcpy" in n.lower()]
     assert len(copies) == 1 and "dtoh" in copies[0].lower(), names
     kernels = [n for n in names if n not in copies]
-    expected = ["_picard_stream3_kernel", "_newton_g4_3_kernel", "_jacobi3_kernel", "_reduce_batch"]
-    assert len(kernels) == 4 and all(k in name for k, name in zip(expected, kernels)), names
+    expected = ["_picard_stream3_kernel"]
+    wide = (d + 63) // 64
+    programs = b * wide
+    sequential = programs >= 128 and (d >= 2048 or (d >= 1024 and t <= 2048))
+    fused = sequential or d >= 512 or (d >= 256 and t <= 1024 and programs >= 32)
+    if sequential:
+        expected.append("_fused_seq_kernel")
+    else:
+        expected.append("_gather_kernel")
+        if t > 32:
+            expected.extend(["_tile_agg_kernel", "_scan_apply_kernel", "_project_bound_kernel"] * 3)
+        if fused:
+            expected.append("_fused_materialize_residual_kernel")
+        else:
+            expected.extend(["_materialize_kernel", "_residual_kernel"])
+    expected.extend(["reduce_kernel", "_jacobi3_kernel", "_reduce_batch"])
+    assert len(kernels) == len(expected) and all(k in name for k, name in zip(expected, kernels)), names
 
 
 @torch.no_grad()
