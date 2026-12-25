@@ -1,0 +1,464 @@
+source: paraslstm_exp_diag_c5_b256_t128_ranges.nsys-rep
+sqlite: paraslstm_exp_diag_c5_b256_t128_ranges.sqlite
+gpus_visible_to_nsys: NVIDIA GeForce RTX 2080 Ti, NVIDIA GeForce RTX 3060
+kernel_device_ids: [0]
+clock: milliseconds after the earlier of the first kernel and the first NVTX range
+one kernel per line: t_ms  dur_us  grid  block  regs  smem_B  range  name
+t_ms is when the kernel started on the GPU
+range is the NVTX scope active at the cudaLaunch, which can be earlier
+kernels: 344
+
+nvtx_ranges:
+  step_0                      0.151 ms  host   15.570 ms
+  step_0/forward              0.158 ms  host   10.332 ms
+  step_0/backward            10.494 ms  host    3.820 ms
+  cub::DeviceRadixSort       13.661 ms  host    0.235 ms
+  cub::DeviceSelect::UniqueByKey     13.968 ms  host    0.035 ms
+  cub::DeviceScan::ExclusiveScan     14.041 ms  host    0.046 ms
+  step_0/adamw               14.318 ms  host    1.401 ms
+  step_1                     15.872 ms  host   13.948 ms
+  step_1/forward             15.875 ms  host    9.446 ms
+  step_1/backward            25.325 ms  host    3.328 ms
+  cub::DeviceRadixSort       28.067 ms  host    0.204 ms
+  cub::DeviceSelect::UniqueByKey     28.341 ms  host    0.031 ms
+  cub::DeviceScan::ExclusiveScan     28.410 ms  host    0.032 ms
+  step_1/adamw               28.657 ms  host    1.161 ms
+  step_2                     29.959 ms  host   14.067 ms
+  step_2/forward             29.962 ms  host    9.320 ms
+  step_2/backward            39.287 ms  host    3.566 ms
+  cub::DeviceRadixSort       42.256 ms  host    0.214 ms
+  cub::DeviceSelect::UniqueByKey     42.542 ms  host    0.030 ms
+  cub::DeviceScan::ExclusiveScan     42.621 ms  host    0.034 ms
+  step_2/adamw               42.857 ms  host    1.168 ms
+  step_3                     44.174 ms  host   14.303 ms
+  step_3/forward             44.177 ms  host    9.389 ms
+  step_3/backward            53.576 ms  host    3.710 ms
+  cub::DeviceRadixSort       56.604 ms  host    0.255 ms
+  cub::DeviceSelect::UniqueByKey     56.945 ms  host    0.036 ms
+  cub::DeviceScan::ExclusiveScan     57.027 ms  host    0.037 ms
+  step_3/adamw               57.290 ms  host    1.185 ms
+
+## (outside nvtx)
+     0.000         3.0           128         256  r56   smem 0       -                       distribution_elementwise_grid_stride_kernel
+     0.120         2.9           128         256  r56   smem 0       -                       distribution_elementwise_grid_stride_kernel
+
+## step_0/forward
+     0.401        37.9         32768          32  r32   smem 0       step_0/forward          vectorized_gather_kernel
+     1.071         1.6             1         128  r16   smem 0       step_0/forward          vectorized_elementwise_kernel
+     1.381       643.3         4x256         256  r118  smem 16896   step_0/forward          volta_sgemm_128x128_tn
+     2.025         2.5             1         128  r24   smem 0       step_0/forward          vectorized_elementwise_kernel
+     2.028         2.0           128         128  r16   smem 0       step_0/forward          vectorized_elementwise_kernel
+     2.031      1386.1         256x4         128  r50   smem 0       step_0/forward          _picard_diag_all_tiles_kernel
+     3.418         2.4             1         128  r24   smem 0       step_0/forward          vectorized_elementwise_kernel
+     3.421         1.9           128         128  r16   smem 0       step_0/forward          vectorized_elementwise_kernel
+     3.424      6114.3        256x32         128  r235  smem 2048    step_0/forward          _slstm_window_walk_kernel
+     9.539       367.3       256x4x8         128  r74   smem 2048    step_0/forward          _slstm_residual_max_kernel
+     9.907         6.6             1         512  r32   smem 2064    step_0/forward          reduce_kernel
+     9.914         3.2             1           1  r32   smem 16      step_0/forward          reduce_kernel
+    10.325       138.6         1x256         256  r118  smem 16896   step_0/forward          volta_sgemm_128x128_tn
+    10.464        60.3          4096        32x4  r38   smem 0       step_0/forward          softmax_warp_forward
+    10.531        49.8             1        1024  r32   smem 8192    step_0/forward          nll_loss_forward_reduce_cuda_kernel_2d
+
+## step_0/backward
+    10.789         1.7             1         128  r16   smem 0       step_0/backward         vectorized_elementwise_kernel
+    11.038        26.8          3872         128  r16   smem 0       step_0/backward         vectorized_elementwise_kernel
+    11.073        52.3             1        1024  r32   smem 0       step_0/backward         nll_loss_backward_reduce_cuda_kernel_2d
+    11.158        91.2          4096        32x4  r37   smem 0       step_0/backward         softmax_warp_backward
+    11.292       171.2        1x1x40         256  r118  smem 16384   step_0/backward         volta_sgemm_128x128_nt
+    11.464         4.8           4x8       32x16  r44   smem 0       step_0/backward         splitKreduce_kernel
+    11.470       126.2         1x256         256  r118  smem 16640   step_0/backward         volta_sgemm_128x128_nn
+    11.597       125.0         16384         128  r16   smem 0       step_0/backward         vectorized_elementwise_kernel
+    11.723        65.6         16384         128  r16   smem 0       step_0/backward         elementwise_kernel
+    11.789         3.0           512         128  r16   smem 0       step_0/backward         elementwise_kernel
+    11.814       245.9         65024         128  r16   smem 0       step_0/backward         elementwise_kernel
+    12.061       648.5         4x256         256  r118  smem 16896   step_0/backward         volta_sgemm_128x128_tn
+    12.710         2.5             1         128  r24   smem 0       step_0/backward         vectorized_elementwise_kernel
+    12.714         1.7            32         128  r16   smem 0       step_0/backward         vectorized_elementwise_kernel
+    12.716         1.3            32         128  r16   smem 0       step_0/backward         vectorized_elementwise_kernel
+    12.718         1.3            32         128  r16   smem 0       step_0/backward         vectorized_elementwise_kernel
+    12.720         1.3            32         128  r16   smem 0       step_0/backward         vectorized_elementwise_kernel
+    12.722       549.7         256x4         128  r61   smem 0       step_0/backward         _slstm_eq26_window_kernel
+    13.273        14.9             1        32x4  r46   smem 2064    step_0/backward         reduce_kernel
+    13.288        10.5             1        32x4  r46   smem 2064    step_0/backward         reduce_kernel
+    13.300        10.4             1        32x4  r46   smem 2064    step_0/backward         reduce_kernel
+    13.311        10.4             1        32x4  r46   smem 2064    step_0/backward         reduce_kernel
+    13.322         2.2           1x4         128  r18   smem 0       step_0/backward         CatArrayBatchedCopy_vectorized
+    13.325         1.8             1         128  r28   smem 0       step_0/backward         vectorized_elementwise_kernel
+    13.327         2.0             1         128  r32   smem 0       step_0/backward         vectorized_elementwise_kernel
+    13.330         3.6             1         128  r32   smem 0       step_0/backward         unrolled_elementwise_kernel
+    13.335         1.9             1         128  r42   smem 0       step_0/backward         vectorized_elementwise_kernel
+    13.337       423.2         1x512         128  r122  smem 12544   step_0/backward         volta_sgemm_128x64_nn
+    13.763       497.7        1x8x40         128  r122  smem 12288   step_0/backward         volta_sgemm_128x64_nt
+    14.265       132.3         4x136        32x4  r46   smem 2064    step_0/backward         reduce_kernel
+    14.398         2.2           512          64  r16   smem 0       step_0/backward         elementwise_kernel_with_index
+
+## cub::DeviceRadixSort
+    14.405         6.6           136         256  r66   smem 32768   cub::DeviceRadixSort    DeviceRadixSortHistogramKernel
+    14.413         1.8             8         256  r27   smem 2336    cub::DeviceRadixSort    DeviceRadixSortExclusiveSumKernel
+    14.418        10.9            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    14.432         8.4            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    14.444         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    14.455         8.3            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    14.467         8.3            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    14.478         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    14.489         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    14.500         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+
+## step_0/backward
+    14.509         1.3            16         128  r16   smem 0       step_0/backward         vectorized_elementwise_kernel
+
+## cub::DeviceSelect::UniqueByKey
+    14.511         1.2             1         128  r16   smem 0       cub::DeviceSelect::UniqueByKey  DeviceCompactInitKernel
+    14.513         5.7           103          64  r52   smem 2560    cub::DeviceSelect::UniqueByKey  DeviceUniqueByKeySweepKernel
+
+## step_0/backward
+    14.520         1.7             4          32  r16   smem 0       step_0/backward         krn_partials_per_segment
+
+## cub::DeviceScan::ExclusiveScan
+    14.523         1.2             1         128  r16   smem 0       cub::DeviceScan::ExclusiveScan  DeviceScanInitKernel
+    14.525         2.5             1         128  r48   smem 7184    cub::DeviceScan::ExclusiveScan  DeviceScanKernel
+
+## step_0/backward
+    14.528         1.6             1           1  r16   smem 0       step_0/backward         compute_num_of_partial_segments
+    14.530         3.1             4          32  r24   smem 0       step_0/backward         krn_partial_segment_offset
+    14.534         3.0             4          32  r16   smem 0       step_0/backward         krn_partial_to_segment_idx
+    14.538        41.1          3397         128  r56   smem 0       step_0/backward         compute_grad_weight_atomic_accumulate
+
+## step_0/adamw
+    14.580         1.8             1         128  r16   smem 0       step_0/adamw            vectorized_elementwise_kernel
+    14.583        15.3             3         512  r28   smem 2048    step_0/adamw            multi_tensor_apply_kernel
+    14.599         2.5             3         512  r16   smem 2048    step_0/adamw            lpnorm_cleanup
+    14.602         2.3           1x3         128  r30   smem 0       step_0/adamw            CatArrayBatchedCopy_alignedK_contig
+    14.683         5.0             1           2  r32   smem 16      step_0/adamw            reduce_kernel
+    14.777         1.6             1         128  r29   smem 0       step_0/adamw            vectorized_elementwise_kernel
+    14.824         1.9             1         128  r28   smem 0       step_0/adamw            vectorized_elementwise_kernel
+    14.864         1.5             1         128  r27   smem 0       step_0/adamw            vectorized_elementwise_kernel
+    14.921         1.7             1         128  r24   smem 0       step_0/adamw            vectorized_elementwise_kernel
+    14.993        11.4             3         512  r32   smem 0       step_0/adamw            multi_tensor_apply_kernel
+    15.310        16.2             5         512  r30   smem 0       step_0/adamw            multi_tensor_apply_kernel
+    15.352        17.3             5         512  r34   smem 0       step_0/adamw            multi_tensor_apply_kernel
+    15.388        15.9             5         512  r30   smem 0       step_0/adamw            multi_tensor_apply_kernel
+    15.426        15.2             5         512  r29   smem 0       step_0/adamw            multi_tensor_apply_kernel
+    15.520        16.5             5         512  r27   smem 0       step_0/adamw            multi_tensor_apply_kernel
+    15.559        16.6             5         512  r38   smem 0       step_0/adamw            multi_tensor_apply_kernel
+    15.587        11.2             5         512  r30   smem 0       step_0/adamw            multi_tensor_apply_kernel
+    15.659        22.0             5         512  r37   smem 0       step_0/adamw            multi_tensor_apply_kernel
+
+## (outside nvtx)
+    15.814         2.9           128         256  r56   smem 0       -                       distribution_elementwise_grid_stride_kernel
+    15.862         2.8           128         256  r56   smem 0       -                       distribution_elementwise_grid_stride_kernel
+
+## step_1/forward
+    15.984        38.2         32768          32  r32   smem 0       step_1/forward          vectorized_gather_kernel
+    16.189         1.8             1         128  r16   smem 0       step_1/forward          vectorized_elementwise_kernel
+    16.359       651.1         4x256         256  r118  smem 16896   step_1/forward          volta_sgemm_128x128_tn
+    17.011         2.5             1         128  r24   smem 0       step_1/forward          vectorized_elementwise_kernel
+    17.014         1.9           128         128  r16   smem 0       step_1/forward          vectorized_elementwise_kernel
+    17.017      1388.8         256x4         128  r50   smem 0       step_1/forward          _picard_diag_all_tiles_kernel
+    18.406         2.4             1         128  r24   smem 0       step_1/forward          vectorized_elementwise_kernel
+    18.410         1.8           128         128  r16   smem 0       step_1/forward          vectorized_elementwise_kernel
+    18.412      6111.5        256x32         128  r235  smem 2048    step_1/forward          _slstm_window_walk_kernel
+    24.525       261.0       256x4x8         128  r74   smem 2048    step_1/forward          _slstm_residual_max_kernel
+    24.787         6.6             1         512  r32   smem 2064    step_1/forward          reduce_kernel
+    24.794         3.3             1           1  r32   smem 16      step_1/forward          reduce_kernel
+    25.147       137.7         1x256         256  r118  smem 16896   step_1/forward          volta_sgemm_128x128_tn
+    25.286        60.6          4096        32x4  r38   smem 0       step_1/forward          softmax_warp_forward
+    25.347        49.1             1        1024  r32   smem 8192    step_1/forward          nll_loss_forward_reduce_cuda_kernel_2d
+
+## step_1/backward
+    25.484         1.7             1         128  r16   smem 0       step_1/backward         vectorized_elementwise_kernel
+    25.719        27.0          3872         128  r16   smem 0       step_1/backward         vectorized_elementwise_kernel
+    25.746        52.0             1        1024  r32   smem 0       step_1/backward         nll_loss_backward_reduce_cuda_kernel_2d
+    25.806        91.3          4096        32x4  r37   smem 0       step_1/backward         softmax_warp_backward
+    25.921       169.9        1x1x40         256  r118  smem 16384   step_1/backward         volta_sgemm_128x128_nt
+    26.092         4.8           4x8       32x16  r44   smem 0       step_1/backward         splitKreduce_kernel
+    26.097       126.4         1x256         256  r118  smem 16640   step_1/backward         volta_sgemm_128x128_nn
+    26.224       123.5         16384         128  r16   smem 0       step_1/backward         vectorized_elementwise_kernel
+    26.349        65.3         16384         128  r16   smem 0       step_1/backward         elementwise_kernel
+    26.415         3.2           512         128  r16   smem 0       step_1/backward         elementwise_kernel
+    26.419       246.1         65024         128  r16   smem 0       step_1/backward         elementwise_kernel
+    26.666       650.6         4x256         256  r118  smem 16896   step_1/backward         volta_sgemm_128x128_tn
+    27.317         2.5             1         128  r24   smem 0       step_1/backward         vectorized_elementwise_kernel
+    27.320         1.7            32         128  r16   smem 0       step_1/backward         vectorized_elementwise_kernel
+    27.323         1.3            32         128  r16   smem 0       step_1/backward         vectorized_elementwise_kernel
+    27.325         1.3            32         128  r16   smem 0       step_1/backward         vectorized_elementwise_kernel
+    27.327         1.3            32         128  r16   smem 0       step_1/backward         vectorized_elementwise_kernel
+    27.329       548.4         256x4         128  r61   smem 0       step_1/backward         _slstm_eq26_window_kernel
+    27.878        14.9             1        32x4  r46   smem 2064    step_1/backward         reduce_kernel
+    27.894        10.6             1        32x4  r46   smem 2064    step_1/backward         reduce_kernel
+    27.905        10.5             1        32x4  r46   smem 2064    step_1/backward         reduce_kernel
+    27.917        10.2             1        32x4  r46   smem 2064    step_1/backward         reduce_kernel
+    27.928         2.2           1x4         128  r18   smem 0       step_1/backward         CatArrayBatchedCopy_vectorized
+    27.931         1.8             1         128  r28   smem 0       step_1/backward         vectorized_elementwise_kernel
+    27.933         2.1             1         128  r32   smem 0       step_1/backward         vectorized_elementwise_kernel
+    27.936         3.8             1         128  r32   smem 0       step_1/backward         unrolled_elementwise_kernel
+    27.941         1.9             1         128  r42   smem 0       step_1/backward         vectorized_elementwise_kernel
+    27.943       421.9         1x512         128  r122  smem 12544   step_1/backward         volta_sgemm_128x64_nn
+    28.368       497.1        1x8x40         128  r122  smem 12288   step_1/backward         volta_sgemm_128x64_nt
+    28.869       132.3         4x136        32x4  r46   smem 2064    step_1/backward         reduce_kernel
+    29.002         2.1           512          64  r16   smem 0       step_1/backward         elementwise_kernel_with_index
+
+## cub::DeviceRadixSort
+    29.010         6.7           136         256  r66   smem 32768   cub::DeviceRadixSort    DeviceRadixSortHistogramKernel
+    29.017         1.9             8         256  r27   smem 2336    cub::DeviceRadixSort    DeviceRadixSortExclusiveSumKernel
+    29.022        11.0            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    29.037         8.3            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    29.049         8.1            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    29.060         8.1            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    29.071         8.1            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    29.082         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    29.093         8.1            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    29.105         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+
+## step_1/backward
+    29.114         1.3            16         128  r16   smem 0       step_1/backward         vectorized_elementwise_kernel
+
+## cub::DeviceSelect::UniqueByKey
+    29.116         1.2             1         128  r16   smem 0       cub::DeviceSelect::UniqueByKey  DeviceCompactInitKernel
+    29.118         5.5           103          64  r52   smem 2560    cub::DeviceSelect::UniqueByKey  DeviceUniqueByKeySweepKernel
+
+## step_1/backward
+    29.124         1.7             4          32  r16   smem 0       step_1/backward         krn_partials_per_segment
+
+## cub::DeviceScan::ExclusiveScan
+    29.127         1.2             1         128  r16   smem 0       cub::DeviceScan::ExclusiveScan  DeviceScanInitKernel
+    29.129         2.6             1         128  r48   smem 7184    cub::DeviceScan::ExclusiveScan  DeviceScanKernel
+
+## step_1/backward
+    29.132         1.6             1           1  r16   smem 0       step_1/backward         compute_num_of_partial_segments
+    29.135         3.2             4          32  r24   smem 0       step_1/backward         krn_partial_segment_offset
+    29.139         3.1             4          32  r16   smem 0       step_1/backward         krn_partial_to_segment_idx
+    29.143        41.4          3397         128  r56   smem 0       step_1/backward         compute_grad_weight_atomic_accumulate
+
+## step_1/adamw
+    29.185         1.8             1         128  r16   smem 0       step_1/adamw            vectorized_elementwise_kernel
+    29.187        14.7             3         512  r28   smem 2048    step_1/adamw            multi_tensor_apply_kernel
+    29.203         2.5             3         512  r16   smem 2048    step_1/adamw            lpnorm_cleanup
+    29.206         2.4           1x3         128  r30   smem 0       step_1/adamw            CatArrayBatchedCopy_alignedK_contig
+    29.209         5.0             1           2  r32   smem 16      step_1/adamw            reduce_kernel
+    29.215         1.6             1         128  r29   smem 0       step_1/adamw            vectorized_elementwise_kernel
+    29.218         2.0             1         128  r28   smem 0       step_1/adamw            vectorized_elementwise_kernel
+    29.220         1.4             1         128  r27   smem 0       step_1/adamw            vectorized_elementwise_kernel
+    29.223         1.8             1         128  r24   smem 0       step_1/adamw            vectorized_elementwise_kernel
+    29.233        11.2             3         512  r32   smem 0       step_1/adamw            multi_tensor_apply_kernel
+    29.482        16.2             5         512  r30   smem 0       step_1/adamw            multi_tensor_apply_kernel
+    29.517        17.2             5         512  r34   smem 0       step_1/adamw            multi_tensor_apply_kernel
+    29.543        15.8             5         512  r30   smem 0       step_1/adamw            multi_tensor_apply_kernel
+    29.574        15.2             5         512  r29   smem 0       step_1/adamw            multi_tensor_apply_kernel
+    29.671        16.8             5         512  r27   smem 0       step_1/adamw            multi_tensor_apply_kernel
+    29.706        16.9             5         512  r38   smem 0       step_1/adamw            multi_tensor_apply_kernel
+    29.731        11.4             5         512  r30   smem 0       step_1/adamw            multi_tensor_apply_kernel
+    29.761        21.9             5         512  r37   smem 0       step_1/adamw            multi_tensor_apply_kernel
+
+## (outside nvtx)
+    29.904         2.8           128         256  r56   smem 0       -                       distribution_elementwise_grid_stride_kernel
+    29.950         2.8           128         256  r56   smem 0       -                       distribution_elementwise_grid_stride_kernel
+
+## step_2/forward
+    30.042        37.6         32768          32  r32   smem 0       step_2/forward          vectorized_gather_kernel
+    30.267         1.6             1         128  r16   smem 0       step_2/forward          vectorized_elementwise_kernel
+    30.448       647.6         4x256         256  r118  smem 16896   step_2/forward          volta_sgemm_128x128_tn
+    31.097         2.5             1         128  r24   smem 0       step_2/forward          vectorized_elementwise_kernel
+    31.100         1.9           128         128  r16   smem 0       step_2/forward          vectorized_elementwise_kernel
+    31.103      1389.5         256x4         128  r50   smem 0       step_2/forward          _picard_diag_all_tiles_kernel
+    32.493         2.6             1         128  r24   smem 0       step_2/forward          vectorized_elementwise_kernel
+    32.496         1.9           128         128  r16   smem 0       step_2/forward          vectorized_elementwise_kernel
+    32.499      6119.3        256x32         128  r235  smem 2048    step_2/forward          _slstm_window_walk_kernel
+    38.619       261.1       256x4x8         128  r74   smem 2048    step_2/forward          _slstm_residual_max_kernel
+    38.881         6.6             1         512  r32   smem 2064    step_2/forward          reduce_kernel
+    38.889         3.3             1           1  r32   smem 16      step_2/forward          reduce_kernel
+    39.148       137.6         1x256         256  r118  smem 16896   step_2/forward          volta_sgemm_128x128_tn
+    39.286        61.8          4096        32x4  r38   smem 0       step_2/forward          softmax_warp_forward
+    39.349        50.0             1        1024  r32   smem 8192    step_2/forward          nll_loss_forward_reduce_cuda_kernel_2d
+
+## step_2/backward
+    39.436         1.6             1         128  r16   smem 0       step_2/backward         vectorized_elementwise_kernel
+    39.669        27.0          3872         128  r16   smem 0       step_2/backward         vectorized_elementwise_kernel
+    39.718        52.1             1        1024  r32   smem 0       step_2/backward         nll_loss_backward_reduce_cuda_kernel_2d
+    39.826        91.6          4096        32x4  r37   smem 0       step_2/backward         softmax_warp_backward
+    40.003       172.6        1x1x40         256  r118  smem 16384   step_2/backward         volta_sgemm_128x128_nt
+    40.177         4.6           4x8       32x16  r44   smem 0       step_2/backward         splitKreduce_kernel
+    40.183       126.5         1x256         256  r118  smem 16640   step_2/backward         volta_sgemm_128x128_nn
+    40.310       124.1         16384         128  r16   smem 0       step_2/backward         vectorized_elementwise_kernel
+    40.435        65.6         16384         128  r16   smem 0       step_2/backward         elementwise_kernel
+    40.501         3.1           512         128  r16   smem 0       step_2/backward         elementwise_kernel
+    40.505       246.0         65024         128  r16   smem 0       step_2/backward         elementwise_kernel
+    40.752       645.7         4x256         256  r118  smem 16896   step_2/backward         volta_sgemm_128x128_tn
+    41.398         2.5             1         128  r24   smem 0       step_2/backward         vectorized_elementwise_kernel
+    41.402         1.7            32         128  r16   smem 0       step_2/backward         vectorized_elementwise_kernel
+    41.404         1.3            32         128  r16   smem 0       step_2/backward         vectorized_elementwise_kernel
+    41.406         1.3            32         128  r16   smem 0       step_2/backward         vectorized_elementwise_kernel
+    41.408         1.3            32         128  r16   smem 0       step_2/backward         vectorized_elementwise_kernel
+    41.410       547.3         256x4         128  r61   smem 0       step_2/backward         _slstm_eq26_window_kernel
+    41.958        15.2             1        32x4  r46   smem 2064    step_2/backward         reduce_kernel
+    41.974        10.8             1        32x4  r46   smem 2064    step_2/backward         reduce_kernel
+    41.986        10.1             1        32x4  r46   smem 2064    step_2/backward         reduce_kernel
+    41.997        10.4             1        32x4  r46   smem 2064    step_2/backward         reduce_kernel
+    42.008         2.2           1x4         128  r18   smem 0       step_2/backward         CatArrayBatchedCopy_vectorized
+    42.011         1.8             1         128  r28   smem 0       step_2/backward         vectorized_elementwise_kernel
+    42.014         2.1             1         128  r32   smem 0       step_2/backward         vectorized_elementwise_kernel
+    42.017         3.6             1         128  r32   smem 0       step_2/backward         unrolled_elementwise_kernel
+    42.021         1.9             1         128  r42   smem 0       step_2/backward         vectorized_elementwise_kernel
+    42.024       422.5         1x512         128  r122  smem 12544   step_2/backward         volta_sgemm_128x64_nn
+    42.449       497.3        1x8x40         128  r122  smem 12288   step_2/backward         volta_sgemm_128x64_nt
+    42.950       132.5         4x136        32x4  r46   smem 2064    step_2/backward         reduce_kernel
+    43.083         2.2           512          64  r16   smem 0       step_2/backward         elementwise_kernel_with_index
+
+## cub::DeviceRadixSort
+    43.091         6.6           136         256  r66   smem 32768   cub::DeviceRadixSort    DeviceRadixSortHistogramKernel
+    43.099         1.8             8         256  r27   smem 2336    cub::DeviceRadixSort    DeviceRadixSortExclusiveSumKernel
+    43.104        10.9            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    43.118         8.3            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    43.129         8.1            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    43.141         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    43.152         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    43.163         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    43.174         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    43.186         8.1            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+
+## step_2/backward
+    43.195         1.3            16         128  r16   smem 0       step_2/backward         vectorized_elementwise_kernel
+
+## cub::DeviceSelect::UniqueByKey
+    43.197         1.2             1         128  r16   smem 0       cub::DeviceSelect::UniqueByKey  DeviceCompactInitKernel
+    43.199         5.5           103          64  r52   smem 2560    cub::DeviceSelect::UniqueByKey  DeviceUniqueByKeySweepKernel
+
+## step_2/backward
+    43.205         1.7             4          32  r16   smem 0       step_2/backward         krn_partials_per_segment
+
+## cub::DeviceScan::ExclusiveScan
+    43.208         1.2             1         128  r16   smem 0       cub::DeviceScan::ExclusiveScan  DeviceScanInitKernel
+    43.210         2.7             1         128  r48   smem 7184    cub::DeviceScan::ExclusiveScan  DeviceScanKernel
+
+## step_2/backward
+    43.213         1.6             1           1  r16   smem 0       step_2/backward         compute_num_of_partial_segments
+    43.216         3.2             4          32  r24   smem 0       step_2/backward         krn_partial_segment_offset
+    43.220         3.1             4          32  r16   smem 0       step_2/backward         krn_partial_to_segment_idx
+    43.224        41.2          3397         128  r56   smem 0       step_2/backward         compute_grad_weight_atomic_accumulate
+
+## step_2/adamw
+    43.266         1.7             1         128  r16   smem 0       step_2/adamw            vectorized_elementwise_kernel
+    43.268        14.9             3         512  r28   smem 2048    step_2/adamw            multi_tensor_apply_kernel
+    43.284         2.5             3         512  r16   smem 2048    step_2/adamw            lpnorm_cleanup
+    43.287         2.3           1x3         128  r30   smem 0       step_2/adamw            CatArrayBatchedCopy_alignedK_contig
+    43.291         5.0             1           2  r32   smem 16      step_2/adamw            reduce_kernel
+    43.296         1.8             1         128  r29   smem 0       step_2/adamw            vectorized_elementwise_kernel
+    43.299         1.9             1         128  r28   smem 0       step_2/adamw            vectorized_elementwise_kernel
+    43.322         1.4             1         128  r27   smem 0       step_2/adamw            vectorized_elementwise_kernel
+    43.363         1.8             1         128  r24   smem 0       step_2/adamw            vectorized_elementwise_kernel
+    43.413        11.2             3         512  r32   smem 0       step_2/adamw            multi_tensor_apply_kernel
+    43.687        15.9             5         512  r30   smem 0       step_2/adamw            multi_tensor_apply_kernel
+    43.724        17.2             5         512  r34   smem 0       step_2/adamw            multi_tensor_apply_kernel
+    43.751        15.9             5         512  r30   smem 0       step_2/adamw            multi_tensor_apply_kernel
+    43.783        15.2             5         512  r29   smem 0       step_2/adamw            multi_tensor_apply_kernel
+    43.873        16.6             5         512  r27   smem 0       step_2/adamw            multi_tensor_apply_kernel
+    43.907        16.3             5         512  r38   smem 0       step_2/adamw            multi_tensor_apply_kernel
+    43.934        11.6             5         512  r30   smem 0       step_2/adamw            multi_tensor_apply_kernel
+    43.966        22.0             5         512  r37   smem 0       step_2/adamw            multi_tensor_apply_kernel
+
+## (outside nvtx)
+    44.115         2.8           128         256  r56   smem 0       -                       distribution_elementwise_grid_stride_kernel
+    44.164         2.8           128         256  r56   smem 0       -                       distribution_elementwise_grid_stride_kernel
+
+## step_3/forward
+    44.260        37.8         32768          32  r32   smem 0       step_3/forward          vectorized_gather_kernel
+    44.496         1.6             1         128  r16   smem 0       step_3/forward          vectorized_elementwise_kernel
+    44.696       654.5         4x256         256  r118  smem 16896   step_3/forward          volta_sgemm_128x128_tn
+    45.351         2.5             1         128  r24   smem 0       step_3/forward          vectorized_elementwise_kernel
+    45.355         1.9           128         128  r16   smem 0       step_3/forward          vectorized_elementwise_kernel
+    45.358      1383.0         256x4         128  r50   smem 0       step_3/forward          _picard_diag_all_tiles_kernel
+    46.741         2.3             1         128  r24   smem 0       step_3/forward          vectorized_elementwise_kernel
+    46.744         1.8           128         128  r16   smem 0       step_3/forward          vectorized_elementwise_kernel
+    46.747      6115.6        256x32         128  r235  smem 2048    step_3/forward          _slstm_window_walk_kernel
+    52.864       266.1       256x4x8         128  r74   smem 2048    step_3/forward          _slstm_residual_max_kernel
+    53.131         6.5             1         512  r32   smem 2064    step_3/forward          reduce_kernel
+    53.138         3.2             1           1  r32   smem 16      step_3/forward          reduce_kernel
+    53.418       137.5         1x256         256  r118  smem 16896   step_3/forward          volta_sgemm_128x128_tn
+    53.556        60.2          4096        32x4  r38   smem 0       step_3/forward          softmax_warp_forward
+    53.617        49.2             1        1024  r32   smem 8192    step_3/forward          nll_loss_forward_reduce_cuda_kernel_2d
+
+## step_3/backward
+    53.742         1.6             1         128  r16   smem 0       step_3/backward         vectorized_elementwise_kernel
+    53.896        27.2          3872         128  r16   smem 0       step_3/backward         vectorized_elementwise_kernel
+    53.924        52.1             1        1024  r32   smem 0       step_3/backward         nll_loss_backward_reduce_cuda_kernel_2d
+    53.987        91.0          4096        32x4  r37   smem 0       step_3/backward         softmax_warp_backward
+    54.109       170.9        1x1x40         256  r118  smem 16384   step_3/backward         volta_sgemm_128x128_nt
+    54.281         4.8           4x8       32x16  r44   smem 0       step_3/backward         splitKreduce_kernel
+    54.287       126.1         1x256         256  r118  smem 16640   step_3/backward         volta_sgemm_128x128_nn
+    54.414       125.0         16384         128  r16   smem 0       step_3/backward         vectorized_elementwise_kernel
+    54.540        65.4         16384         128  r16   smem 0       step_3/backward         elementwise_kernel
+    54.606         3.1           512         128  r16   smem 0       step_3/backward         elementwise_kernel
+    54.610       246.0         65024         128  r16   smem 0       step_3/backward         elementwise_kernel
+    54.857       660.9         4x256         256  r118  smem 16896   step_3/backward         volta_sgemm_128x128_tn
+    55.519         2.5             1         128  r24   smem 0       step_3/backward         vectorized_elementwise_kernel
+    55.522         1.6            32         128  r16   smem 0       step_3/backward         vectorized_elementwise_kernel
+    55.524         1.3            32         128  r16   smem 0       step_3/backward         vectorized_elementwise_kernel
+    55.527         1.3            32         128  r16   smem 0       step_3/backward         vectorized_elementwise_kernel
+    55.529         1.3            32         128  r16   smem 0       step_3/backward         vectorized_elementwise_kernel
+    55.531       547.3         256x4         128  r61   smem 0       step_3/backward         _slstm_eq26_window_kernel
+    56.079        14.8             1        32x4  r46   smem 2064    step_3/backward         reduce_kernel
+    56.094        10.9             1        32x4  r46   smem 2064    step_3/backward         reduce_kernel
+    56.106        10.2             1        32x4  r46   smem 2064    step_3/backward         reduce_kernel
+    56.117        10.5             1        32x4  r46   smem 2064    step_3/backward         reduce_kernel
+    56.128         2.2           1x4         128  r18   smem 0       step_3/backward         CatArrayBatchedCopy_vectorized
+    56.131         1.8             1         128  r28   smem 0       step_3/backward         vectorized_elementwise_kernel
+    56.134         2.0             1         128  r32   smem 0       step_3/backward         vectorized_elementwise_kernel
+    56.137         3.8             1         128  r32   smem 0       step_3/backward         unrolled_elementwise_kernel
+    56.141         1.9             1         128  r42   smem 0       step_3/backward         vectorized_elementwise_kernel
+    56.144       424.0         1x512         128  r122  smem 12544   step_3/backward         volta_sgemm_128x64_nn
+    56.571       497.9        1x8x40         128  r122  smem 12288   step_3/backward         volta_sgemm_128x64_nt
+    57.072       132.1         4x136        32x4  r46   smem 2064    step_3/backward         reduce_kernel
+    57.205         2.2           512          64  r16   smem 0       step_3/backward         elementwise_kernel_with_index
+
+## cub::DeviceRadixSort
+    57.213         6.6           136         256  r66   smem 32768   cub::DeviceRadixSort    DeviceRadixSortHistogramKernel
+    57.220         1.8             8         256  r27   smem 2336    cub::DeviceRadixSort    DeviceRadixSortExclusiveSumKernel
+    57.225        11.1            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    57.240         8.3            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    57.251         8.1            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    57.262         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    57.274         8.1            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    57.285         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    57.296         8.2            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+    57.307         8.1            12         256  r100  smem 35904   cub::DeviceRadixSort    DeviceRadixSortOnesweepKernel
+
+## step_3/backward
+    57.316         1.3            16         128  r16   smem 0       step_3/backward         vectorized_elementwise_kernel
+
+## cub::DeviceSelect::UniqueByKey
+    57.318         1.2             1         128  r16   smem 0       cub::DeviceSelect::UniqueByKey  DeviceCompactInitKernel
+    57.320         5.6           103          64  r52   smem 2560    cub::DeviceSelect::UniqueByKey  DeviceUniqueByKeySweepKernel
+
+## step_3/backward
+    57.327         1.7             4          32  r16   smem 0       step_3/backward         krn_partials_per_segment
+
+## cub::DeviceScan::ExclusiveScan
+    57.330         1.2             1         128  r16   smem 0       cub::DeviceScan::ExclusiveScan  DeviceScanInitKernel
+    57.332         2.6             1         128  r48   smem 7184    cub::DeviceScan::ExclusiveScan  DeviceScanKernel
+
+## step_3/backward
+    57.335         1.6             1           1  r16   smem 0       step_3/backward         compute_num_of_partial_segments
+    57.338         3.1             4          32  r24   smem 0       step_3/backward         krn_partial_segment_offset
+    57.342         3.0             4          32  r16   smem 0       step_3/backward         krn_partial_to_segment_idx
+    57.345        41.0          3397         128  r56   smem 0       step_3/backward         compute_grad_weight_atomic_accumulate
+
+## step_3/adamw
+    57.446         1.7             1         128  r16   smem 0       step_3/adamw            vectorized_elementwise_kernel
+    57.478        15.0             3         512  r28   smem 2048    step_3/adamw            multi_tensor_apply_kernel
+    57.494         2.5             3         512  r16   smem 2048    step_3/adamw            lpnorm_cleanup
+    57.552         2.3           1x3         128  r30   smem 0       step_3/adamw            CatArrayBatchedCopy_alignedK_contig
+    57.598         5.1             1           2  r32   smem 16      step_3/adamw            reduce_kernel
+    57.696         1.8             1         128  r29   smem 0       step_3/adamw            vectorized_elementwise_kernel
+    57.735         1.9             1         128  r28   smem 0       step_3/adamw            vectorized_elementwise_kernel
+    57.772         1.5             1         128  r27   smem 0       step_3/adamw            vectorized_elementwise_kernel
+    57.812         1.7             1         128  r24   smem 0       step_3/adamw            vectorized_elementwise_kernel
+    57.862        11.4             3         512  r32   smem 0       step_3/adamw            multi_tensor_apply_kernel
+    58.134        16.4             5         512  r30   smem 0       step_3/adamw            multi_tensor_apply_kernel
+    58.172        17.8             5         512  r34   smem 0       step_3/adamw            multi_tensor_apply_kernel
+    58.199        15.7             5         512  r30   smem 0       step_3/adamw            multi_tensor_apply_kernel
+    58.231        15.3             5         512  r29   smem 0       step_3/adamw            multi_tensor_apply_kernel
+    58.322        16.7             5         512  r27   smem 0       step_3/adamw            multi_tensor_apply_kernel
+    58.358        16.7             5         512  r38   smem 0       step_3/adamw            multi_tensor_apply_kernel
+    58.383        11.5             5         512  r30   smem 0       step_3/adamw            multi_tensor_apply_kernel
+    58.416        21.9             5         512  r37   smem 0       step_3/adamw            multi_tensor_apply_kernel
+
