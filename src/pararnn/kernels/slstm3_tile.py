@@ -596,7 +596,7 @@ def _launch_plan(batch, hidden, time):
     return 64, 2, sequential, fused
 
 
-def tile_newton_solve(guess, wx, r, h0, *, eps=None, steps=3, omega=1.0, residual_workspace=None, tile=TILE):
+def tile_newton_solve(guess, wx, r, h0, *, eps=None, steps=3, omega=1.0, residual_workspace=None, tile=TILE, return_bound=False):
     """Run tile-exact Newton from a Picard trajectory and materialize states."""
     del eps
     b, t, slots, d = guess.shape
@@ -662,4 +662,6 @@ def tile_newton_solve(guess, wx, r, h0, *, eps=None, steps=3, omega=1.0, residua
                     n_dtiles=d_tiles, batch=b, **launch,
                 )
                 peak = tile_peaks.amax()
+    if return_bound:
+        return out, peak, bound
     return out, peak
