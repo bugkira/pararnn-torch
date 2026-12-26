@@ -478,10 +478,8 @@ def tile_reverse_par(bound, wx, dy, r, h0=None, *, tile=TILE):
             bound, wx, r, dy, jac_t, g, t, m, d, TILE=tile, BLOCK_D=block, WARPS=warps, batch=b,
             num_warps=warps,
         )
-        jac_rev = jac_t.flip(1).contiguous()
-        g_rev = g.flip(1).contiguous()
-        _, mu_rev = incl_scan3_par(jac_rev, g_rev)
-        mu_in = mu_rev.flip(1).contiguous()
+        _, mu_in = incl_scan3_par(jac_t, g, reverse=True, store_jac=False)
+        del jac_t, g
         gr_tiles = wx.new_empty(b, m, 4, d)
         _tile_reverse_vjp_smem_par[_batch_grid(m * d_tiles, b)](
             bound, wx, r, dy, mu_in, dw, gr_tiles, t, m, d, TILE=tile, BLOCK_D=block, WARPS=warps, batch=b,

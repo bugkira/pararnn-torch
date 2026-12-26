@@ -217,7 +217,8 @@ def _shift_excl(q, eye, OFFSET: tl.constexpr, N: tl.constexpr, BLOCK_D: tl.const
 
 @triton.jit(do_not_specialize=["batch"], do_not_specialize_on_alignment=["batch"])
 def _scan3_reg_par(
-    JacIn, RIn, JacOut, ROut, N, D: tl.constexpr, N_PAD: tl.constexpr, BLOCK_D: tl.constexpr, batch=None,
+    JacIn, RIn, JacOut, ROut, N, D: tl.constexpr, N_PAD: tl.constexpr, BLOCK_D: tl.constexpr,
+    REVERSE: tl.constexpr, STORE_JAC: tl.constexpr, batch=None,
 ):
     """Inclusive Hillis-Steele scan of a short 3x3 axis in registers."""
     b = _batch_row()
@@ -228,8 +229,9 @@ def _scan3_reg_par(
     mask_d = d < D
     offs = tl.arange(0, N_PAD)
     live = (offs[:, None] < N) & mask_d[None, :]
-    src = ((b * N + offs[:, None]) * 9) * D + d[None, :]
-    rsrc = ((b * N + offs[:, None]) * 3) * D + d[None, :]
+    idx = tl.where(REVERSE, N - 1 - offs, offs)
+    src = ((b * N + idx[:, None]) * 9) * D + d[None, :]
+    rsrc = ((b * N + idx[:, None]) * 3) * D + d[None, :]
     j00 = tl.load(JacIn + src + 0 * D, live, 1.0)
     j01 = tl.load(JacIn + src + 1 * D, live, 0.0)
     j02 = tl.load(JacIn + src + 2 * D, live, 0.0)
@@ -286,15 +288,16 @@ def _scan3_reg_par(
         r1 = tl.where(take, s1, r1)
         r2 = tl.where(take, s2, r2)
         offset *= 2
-    tl.store(JacOut + src + 0 * D, j00, live)
-    tl.store(JacOut + src + 1 * D, j01, live)
-    tl.store(JacOut + src + 2 * D, j02, live)
-    tl.store(JacOut + src + 3 * D, j10, live)
-    tl.store(JacOut + src + 4 * D, j11, live)
-    tl.store(JacOut + src + 5 * D, j12, live)
-    tl.store(JacOut + src + 6 * D, j20, live)
-    tl.store(JacOut + src + 7 * D, j21, live)
-    tl.store(JacOut + src + 8 * D, j22, live)
+    if STORE_JAC:
+        tl.store(JacOut + src + 0 * D, j00, live)
+        tl.store(JacOut + src + 1 * D, j01, live)
+        tl.store(JacOut + src + 2 * D, j02, live)
+        tl.store(JacOut + src + 3 * D, j10, live)
+        tl.store(JacOut + src + 4 * D, j11, live)
+        tl.store(JacOut + src + 5 * D, j12, live)
+        tl.store(JacOut + src + 6 * D, j20, live)
+        tl.store(JacOut + src + 7 * D, j21, live)
+        tl.store(JacOut + src + 8 * D, j22, live)
     tl.store(ROut + rsrc, r0, live)
     tl.store(ROut + rsrc + D, r1, live)
     tl.store(ROut + rsrc + 2 * D, r2, live)
@@ -303,7 +306,7 @@ def _scan3_reg_par(
 @triton.jit(do_not_specialize=["batch"], do_not_specialize_on_alignment=["batch"])
 def _scan3_chunk_reg_par(
     JacIn, RIn, JacOut, ROut, TotJ, TotR, N, D: tl.constexpr,
-    CHUNK: tl.constexpr, BLOCK_D: tl.constexpr, batch=None,
+    CHUNK: tl.constexpr, BLOCK_D: tl.constexpr, REVERSE: tl.constexpr, batch=None,
 ):
     """Inclusive register scan of one chunk, plus the chunk total."""
     b = _batch_row()
@@ -318,8 +321,9 @@ def _scan3_chunk_reg_par(
     offs = tl.arange(0, CHUNK)
     i = chunk * CHUNK + offs
     live = (i[:, None] < N) & mask_d[None, :]
-    src = ((b * N + i[:, None]) * 9) * D + d[None, :]
-    rsrc = ((b * N + i[:, None]) * 3) * D + d[None, :]
+    idx = tl.where(REVERSE, N - 1 - i, i)
+    src = ((b * N + idx[:, None]) * 9) * D + d[None, :]
+    rsrc = ((b * N + idx[:, None]) * 3) * D + d[None, :]
     j00 = tl.load(JacIn + src + 0 * D, live, 1.0)
     j01 = tl.load(JacIn + src + 1 * D, live, 0.0)
     j02 = tl.load(JacIn + src + 2 * D, live, 0.0)
@@ -409,7 +413,8 @@ def _scan3_chunk_reg_par(
 
 @triton.jit(do_not_specialize=["batch"], do_not_specialize_on_alignment=["batch"])
 def _scan3_apply_chunk_par(
-    Jac, Resid, PrefJ, PrefR, N, D: tl.constexpr, CHUNK: tl.constexpr, BLOCK_D: tl.constexpr, batch=None,
+    Jac, Resid, PrefJ, PrefR, N, D: tl.constexpr, CHUNK: tl.constexpr, BLOCK_D: tl.constexpr,
+    REVERSE: tl.constexpr, STORE_JAC: tl.constexpr, batch=None,
 ):
     """Compose each tile with the exclusive prefix of its chunk."""
     b = _batch_row()
@@ -423,8 +428,9 @@ def _scan3_apply_chunk_par(
     mask = (i < N) & (d < D)
     chunk = i // CHUNK
     take = mask & (chunk > 0)
-    src = ((b * N + i) * 9) * D + d
-    rsrc = ((b * N + i) * 3) * D + d
+    idx = tl.where(REVERSE, N - 1 - i, i)
+    src = ((b * N + idx) * 9) * D + d
+    rsrc = ((b * N + idx) * 3) * D + d
     j00 = tl.load(Jac + src + 0 * D, mask, 1.0)
     j01 = tl.load(Jac + src + 1 * D, mask, 0.0)
     j02 = tl.load(Jac + src + 2 * D, mask, 0.0)
@@ -468,33 +474,40 @@ def _scan3_apply_chunk_par(
     s0 = tl.where(tiny_q & ((s0 != s0) | (tl.abs(s0) == float("inf"))), 0.0, s0)
     s1 = tl.where(tiny_q & ((s1 != s1) | (tl.abs(s1) == float("inf"))), 0.0, s1)
     s2 = tl.where(tiny_q & ((s2 != s2) | (tl.abs(s2) == float("inf"))), 0.0, s2)
-    tl.store(Jac + src + 0 * D, tl.where(take, n00, j00), mask)
-    tl.store(Jac + src + 1 * D, tl.where(take, n01, j01), mask)
-    tl.store(Jac + src + 2 * D, tl.where(take, n02, j02), mask)
-    tl.store(Jac + src + 3 * D, tl.where(take, n10, j10), mask)
-    tl.store(Jac + src + 4 * D, tl.where(take, n11, j11), mask)
-    tl.store(Jac + src + 5 * D, tl.where(take, n12, j12), mask)
-    tl.store(Jac + src + 6 * D, tl.where(take, n20, j20), mask)
-    tl.store(Jac + src + 7 * D, tl.where(take, n21, j21), mask)
-    tl.store(Jac + src + 8 * D, tl.where(take, n22, j22), mask)
+    if STORE_JAC:
+        tl.store(Jac + src + 0 * D, tl.where(take, n00, j00), mask)
+        tl.store(Jac + src + 1 * D, tl.where(take, n01, j01), mask)
+        tl.store(Jac + src + 2 * D, tl.where(take, n02, j02), mask)
+        tl.store(Jac + src + 3 * D, tl.where(take, n10, j10), mask)
+        tl.store(Jac + src + 4 * D, tl.where(take, n11, j11), mask)
+        tl.store(Jac + src + 5 * D, tl.where(take, n12, j12), mask)
+        tl.store(Jac + src + 6 * D, tl.where(take, n20, j20), mask)
+        tl.store(Jac + src + 7 * D, tl.where(take, n21, j21), mask)
+        tl.store(Jac + src + 8 * D, tl.where(take, n22, j22), mask)
     tl.store(Resid + rsrc, tl.where(take, s0, r0), mask)
     tl.store(Resid + rsrc + D, tl.where(take, s1, r1), mask)
     tl.store(Resid + rsrc + 2 * D, tl.where(take, s2, r2), mask)
 
 
-def _scan3_reg(jac, resid, block):
+def _scan3_reg(jac, resid, block, *, reverse=False, store_jac=True):
     b, n, _, d = jac.shape
-    jac_out = torch.empty_like(jac)
+    jac_out = torch.empty_like(jac) if store_jac else jac
     r_out = torch.empty_like(resid)
     _scan3_reg_par[_batch_grid(triton.cdiv(d, block), b)](
         jac, resid, jac_out, r_out, n, d,
-        N_PAD=_next_pow2(n), BLOCK_D=block, batch=b, num_warps=_SCAN_WARPS, num_stages=1,
+        N_PAD=_next_pow2(n), BLOCK_D=block, REVERSE=reverse, STORE_JAC=store_jac,
+        batch=b, num_warps=_SCAN_WARPS, num_stages=1,
     )
     return jac_out, r_out
 
 
-def incl_scan3_par(jac, resid, *, block=16):
-    """Inclusive scan of tile aggregates ``[B,N,9,D]`` and residuals ``[B,N,3,D]``."""
+def incl_scan3_par(jac, resid, *, block=16, reverse=False, store_jac=True):
+    """Inclusive scan of tile aggregates ``[B,N,9,D]`` and residuals ``[B,N,3,D]``.
+
+    ``reverse=True`` walks the tile axis from the last tile to the first and
+    writes the result in the original tile order. ``store_jac=False`` keeps the
+    composed residual and skips stores of the scanned Jacobian.
+    """
     b, n, nine, d = jac.shape
     if n == 0:
         return jac, resid
@@ -502,7 +515,7 @@ def incl_scan3_par(jac, resid, *, block=16):
         raise ValueError("Expected 3x3 tile aggregates")
     jac, resid = jac.contiguous(), resid.contiguous()
     if n <= _SCAN_CHUNK:
-        return _scan3_reg(jac, resid, block)
+        return _scan3_reg(jac, resid, block, reverse=reverse, store_jac=store_jac)
     n_chunks = triton.cdiv(n, _SCAN_CHUNK)
     jac_out = torch.empty_like(jac)
     r_out = torch.empty_like(resid)
@@ -511,12 +524,14 @@ def incl_scan3_par(jac, resid, *, block=16):
     d_tiles = triton.cdiv(d, block)
     _scan3_chunk_reg_par[_batch_grid(n_chunks * d_tiles, b)](
         jac, resid, jac_out, r_out, tot_j, tot_r, n, d,
-        CHUNK=_SCAN_CHUNK, BLOCK_D=block, batch=b, num_warps=_SCAN_WARPS, num_stages=1,
+        CHUNK=_SCAN_CHUNK, BLOCK_D=block, REVERSE=reverse, batch=b,
+        num_warps=_SCAN_WARPS, num_stages=1,
     )
     tot_j, tot_r = incl_scan3_par(tot_j, tot_r, block=block)
     _scan3_apply_chunk_par[_batch_grid(n * d_tiles, b)](
         jac_out, r_out, tot_j, tot_r, n, d,
-        CHUNK=_SCAN_CHUNK, BLOCK_D=block, batch=b, num_warps=2, num_stages=1,
+        CHUNK=_SCAN_CHUNK, BLOCK_D=block, REVERSE=reverse, STORE_JAC=store_jac,
+        batch=b, num_warps=2, num_stages=1,
     )
     return jac_out, r_out
 
