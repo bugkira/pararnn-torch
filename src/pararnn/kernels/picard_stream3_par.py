@@ -30,25 +30,25 @@ def _logaddexp(a, b):
 @triton.jit(do_not_specialize=["batch"], do_not_specialize_on_alignment=["batch"])
 def _picard_window_nu_par(
     WX, R, H0, Hidden, A, B, T, NWin, D: tl.constexpr, W: tl.constexpr,
-    MIX: tl.constexpr, Clipped=None, clip=None, batch=None,
+    MIX: tl.constexpr, BLOCK_D: tl.constexpr, Clipped=None, clip=None, batch=None,
 ):
     """Window aggregate of the nu monoid. One program owns one window."""
     b = _batch_row()
     if batch is not None:
         if b >= batch:
             return
-    d_tiles = (D + 31) // 32
+    d_tiles = (D + BLOCK_D - 1) // BLOCK_D
     flat = tl.program_id(0)
     w = flat // d_tiles
-    d = (flat % d_tiles) * 32 + tl.arange(0, 32)
+    d = (flat % d_tiles) * BLOCK_D + tl.arange(0, BLOCK_D)
     mask_d = d < D
     ri, rf, rz, ro = _load_r4(R, Clipped, clip, d, (b == 0) & (w == 0), D)
     if H0 is None:
-        h0 = tl.zeros((32,), tl.float32)
+        h0 = tl.zeros((BLOCK_D,), tl.float32)
     else:
         h0 = tl.load(H0 + b * 3 * D + 2 * D + d, mask_d, 0.0)
-    a = tl.zeros((32,), tl.float32)
-    bb = tl.full((32,), _NEG, tl.float32)
+    a = tl.zeros((BLOCK_D,), tl.float32)
+    bb = tl.full((BLOCK_D,), _NEG, tl.float32)
     t0 = w * W
     for k in tl.range(0, W, num_stages=1):
         t = t0 + k
@@ -77,22 +77,22 @@ def _picard_window_nu_par(
 @triton.jit(do_not_specialize=["batch"], do_not_specialize_on_alignment=["batch"])
 def _picard_window_affine_par(
     WX, R, H0, Hidden, NuA, NuB, G, U, NuOut, T, NWin, D: tl.constexpr, W: tl.constexpr,
-    MIX: tl.constexpr, batch=None,
+    MIX: tl.constexpr, BLOCK_D: tl.constexpr, batch=None,
 ):
     """After the nu scan, form the affine window aggregate and write nu."""
     b = _batch_row()
     if batch is not None:
         if b >= batch:
             return
-    d_tiles = (D + 31) // 32
+    d_tiles = (D + BLOCK_D - 1) // BLOCK_D
     flat = tl.program_id(0)
     w = flat // d_tiles
-    d = (flat % d_tiles) * 32 + tl.arange(0, 32)
+    d = (flat % d_tiles) * BLOCK_D + tl.arange(0, BLOCK_D)
     mask_d = d < D
     ri, rf, rz, ro = _load_r4(R, None, None, d, False, D)
     if H0 is None:
-        nu0 = tl.full((32,), _NEG, tl.float32)
-        h0 = tl.zeros((32,), tl.float32)
+        nu0 = tl.full((BLOCK_D,), _NEG, tl.float32)
+        h0 = tl.zeros((BLOCK_D,), tl.float32)
     else:
         nu0 = tl.load(H0 + b * 3 * D + D + d, mask_d, _NEG)
         h0 = tl.load(H0 + b * 3 * D + 2 * D + d, mask_d, 0.0)
@@ -101,8 +101,8 @@ def _picard_window_affine_par(
     else:
         prev = (b * NWin + w - 1) * D + d
         nu_start = _logaddexp(tl.load(NuA + prev, mask_d, 0.0) + nu0, tl.load(NuB + prev, mask_d, _NEG))
-    g_acc = tl.full((32,), 1.0, tl.float32)
-    u_acc = tl.zeros((32,), tl.float32)
+    g_acc = tl.full((BLOCK_D,), 1.0, tl.float32)
+    u_acc = tl.zeros((BLOCK_D,), tl.float32)
     nu_prev = nu_start
     t0 = w * W
     for k in tl.range(0, W, num_stages=1):
@@ -138,23 +138,24 @@ def _picard_window_affine_par(
 @triton.jit(do_not_specialize=["batch"], do_not_specialize_on_alignment=["batch"])
 def _picard_window_apply_par(
     WX, R, H0, Hidden, NuSeq, AffG, AffU, Out, Bound, T, M, NWin, D: tl.constexpr,
-    W: tl.constexpr, TILE: tl.constexpr, MIX: tl.constexpr, FINAL: tl.constexpr, batch=None,
+    W: tl.constexpr, TILE: tl.constexpr, MIX: tl.constexpr, FINAL: tl.constexpr,
+    BLOCK_D: tl.constexpr, batch=None,
 ):
     """Apply scanned carries inside each window and write hidden states."""
     b = _batch_row()
     if batch is not None:
         if b >= batch:
             return
-    d_tiles = (D + 31) // 32
+    d_tiles = (D + BLOCK_D - 1) // BLOCK_D
     flat = tl.program_id(0)
     w = flat // d_tiles
-    d = (flat % d_tiles) * 32 + tl.arange(0, 32)
+    d = (flat % d_tiles) * BLOCK_D + tl.arange(0, BLOCK_D)
     mask_d = d < D
     ri, rf, rz, ro = _load_r4(R, None, None, d, False, D)
     if H0 is None:
-        c0 = tl.zeros((32,), tl.float32)
-        nu0 = tl.full((32,), _NEG, tl.float32)
-        h0 = tl.zeros((32,), tl.float32)
+        c0 = tl.zeros((BLOCK_D,), tl.float32)
+        nu0 = tl.full((BLOCK_D,), _NEG, tl.float32)
+        h0 = tl.zeros((BLOCK_D,), tl.float32)
     else:
         c0 = tl.load(H0 + b * 3 * D + d, mask_d, 0.0)
         nu0 = tl.load(H0 + b * 3 * D + D + d, mask_d, _NEG)
@@ -243,7 +244,8 @@ def stream_picard3_par(wx, r, h0, n_picard, out, fused_passes, window=None, *, c
         raise ValueError("Picard window must divide the tile length")
     n_win = (t + window - 1) // window
     hidden = None
-    d_tiles = triton.cdiv(d, 32)
+    block = 64
+    d_tiles = triton.cdiv(d, block)
     with torch.cuda.device(wx.device):
         for p in range(fused_passes):
             mix = hidden is not None
@@ -251,7 +253,7 @@ def stream_picard3_par(wx, r, h0, n_picard, out, fused_passes, window=None, *, c
             bb = wx.new_empty(b, n_win, d)
             _picard_window_nu_par[_batch_grid(n_win * d_tiles, b)](
                 wx, r, h0, hidden if mix else wx, a, bb, t, n_win, d,
-                W=window, MIX=mix, Clipped=clipped if p == 0 else None,
+                W=window, MIX=mix, BLOCK_D=block, Clipped=clipped if p == 0 else None,
                 clip=None if clip is None else float(clip), batch=b, num_warps=2, num_stages=1,
             )
             a, bb = incl_scan_nu_par(a, bb)
@@ -260,14 +262,14 @@ def stream_picard3_par(wx, r, h0, n_picard, out, fused_passes, window=None, *, c
             nu_seq = wx.new_empty(b, t, d)
             _picard_window_affine_par[_batch_grid(n_win * d_tiles, b)](
                 wx, r, h0, hidden if mix else wx, a, bb, g, u, nu_seq, t, n_win, d,
-                W=window, MIX=mix, batch=b, num_warps=2, num_stages=1,
+                W=window, MIX=mix, BLOCK_D=block, batch=b, num_warps=2, num_stages=1,
             )
             g, u = incl_scan_affine_par(g, u)
             nxt = wx.new_empty(b, t, d)
             final = p == fused_passes - 1
             _picard_window_apply_par[_batch_grid(n_win * d_tiles, b)](
                 wx, r, h0, hidden if mix else wx, nu_seq, g, u, nxt, out, t, m, n_win, d,
-                W=window, TILE=tile, MIX=mix, FINAL=final, batch=b, num_warps=2, num_stages=1,
+                W=window, TILE=tile, MIX=mix, FINAL=final, BLOCK_D=block, batch=b, num_warps=2, num_stages=1,
             )
             hidden = nxt
     return out if clipped is None else (out, clipped)
